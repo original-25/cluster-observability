@@ -123,7 +123,7 @@ class PodMetadataCache:
 
 
 class CgroupCollector:
-    """Collect CPU and Memory metrics from cgroup v2"""
+    """Collect CPU and Memory metrics from cgroup v2 - DEBUG VERSION"""
     
     CGROUP_ROOT = "/sys/fs/cgroup"
     KUBEPODS_SLICE = "kubepods.slice"
@@ -131,210 +131,150 @@ class CgroupCollector:
     def __init__(self, metadata_cache: PodMetadataCache):
         self.metadata_cache = metadata_cache
         self.previous_cpu = {}
-        self.cgroup_cache = {}  # Cache for pod UID -> cgroup path
         
     def _find_pod_cgroups_via_proc(self) -> Dict[str, str]:
         """
         Find pod cgroups by checking /proc for running processes
-        Returns: {pod_uid: cgroup_path}
+        FIX: Handle both dashed (standard) and dashless (systemd) UUIDs
         """
         pod_cgroups = {}
         
         try:
-            # Get all PIDs
-            for pid_str in os.listdir('/proc'):
-                if not pid_str.isdigit():
-                    continue
-                    
+            # Quét nhanh các thư mục số trong /proc
+            pids = [p for p in os.listdir('/proc') if p.isdigit()]
+            
+            for pid_str in pids: 
                 try:
-                    # Read cgroup file
                     cgroup_file = f'/proc/{pid_str}/cgroup'
                     with open(cgroup_file, 'r') as f:
                         content = f.read()
                     
-                    # Look for pod UID in cgroup path
                     for line in content.split('\n'):
                         if 'pod' in line:
-                            # Extract pod UID
-                            match = re.search(r'pod([a-f0-9\-_]+)', line)
+                            # Regex bắt cả trường hợp có _ hoặc - hoặc dính liền
+                            match = re.search(r'pod[-_]?([a-f0-9\-_]+)', line)
                             if match:
-                                pod_uid = match.group(1).replace('_', '-')
+                                raw_uid = match.group(1)
+                                # 1. Xử lý dấu gạch dưới (systemd hay biến - thành _)
+                                clean_uid = raw_uid.replace('_', '-')
                                 
-                                # Extract cgroup path
-                                # Format: 0::/kubepods/besteffort/pod<uid>/container
+                                # 2. LOGIC FIX QUAN TRỌNG: Re-format UUID nếu bị mất dấu gạch ngang
+                                # UUID chuẩn có 36 ký tự (32 hex + 4 gạch). Nếu chỉ có 32, nghĩa là mất gạch.
+                                if len(clean_uid) == 32 and '-' not in clean_uid:
+                                    pod_uid = f"{clean_uid[:8]}-{clean_uid[8:12]}-{clean_uid[12:16]}-{clean_uid[16:20]}-{clean_uid[20:]}"
+                                else:
+                                    pod_uid = clean_uid
+
+                                # Lấy đường dẫn file path
                                 parts = line.split('::')
                                 if len(parts) == 2:
                                     cgroup_path = parts[1].strip()
-                                    # Convert to filesystem path
                                     fs_path = os.path.join(self.CGROUP_ROOT, cgroup_path.lstrip('/'))
                                     
-                                    # Get parent directory (pod level, not container)
+                                    # Tìm đúng thư mục cha (pod level)
                                     pod_path = fs_path
-                                    while 'pod' in pod_path and not pod_path.endswith(pod_uid):
+                                    # Logic lùi thư mục đến khi tìm thấy thư mục chứa chuỗi UID gốc
+                                    while len(pod_path) > len(self.CGROUP_ROOT):
+                                        dirname = os.path.basename(pod_path)
+                                        # So sánh lỏng lẻo hơn: chỉ cần dirname chứa raw_uid
+                                        if raw_uid in dirname:
+                                            break
+                                        if 'pod' in dirname and pod_uid in dirname: # Trường hợp dirname đã có gạch
+                                            break
                                         pod_path = os.path.dirname(pod_path)
                                     
+                                    # Lưu vào map nếu chưa có
                                     if pod_uid not in pod_cgroups:
-                                        pod_cgroups[pod_uid] = pod_path
-                                        logger.debug(f"Found pod {pod_uid} at {pod_path}")
+                                        # Kiểm tra nhanh xem UID này có tồn tại trong K8s Cache không
+                                        if self.metadata_cache.get(pod_uid):
+                                            pod_cgroups[pod_uid] = pod_path
+                                            # Logger debug 1 lần để xác nhận fix thành công
+                                            if not hasattr(self, '_success_log_printed'):
+                                                logger.info(f"FIXED UID SUCCESS: Raw '{raw_uid}' -> Formatted '{pod_uid}'")
+                                                self._success_log_printed = True
                                     
                 except (FileNotFoundError, PermissionError):
                     continue
-                except Exception as e:
-                    logger.debug(f"Error reading /proc/{pid_str}/cgroup: {e}")
+                except Exception:
                     continue
                     
         except Exception as e:
             logger.error(f"Error scanning /proc: {e}")
             
         return pod_cgroups
-        
-    def _parse_pod_uid_from_path(self, cgroup_path: str) -> Optional[str]:
-        """
-        Extract Pod UID from cgroup path
-        Example: kubepods-besteffort-pod<UID>.slice
-        """
-        # Pattern for standard K8s cgroup paths
-        patterns = [
-            r'pod([a-f0-9\-]+)\.slice',
-            r'pod([a-f0-9\-]+)',
-            r'cri-containerd-([a-f0-9]+)\.scope'
-        ]
-        
-        for pattern in patterns:
-            match = re.search(pattern, cgroup_path)
-            if match:
-                uid = match.group(1).replace('_', '-')
-                return uid
-        return None
-        
+
     def collect(self) -> Dict[str, Tuple[float, int]]:
         """
-        Collect CPU and Memory metrics
-        Returns: {pod_uid: (cpu_seconds, memory_bytes)}
+        Collect CPU and Memory metrics with DEBUG LOGS
         """
         metrics = {}
         
         try:
-            # Method 1: Try to find pods via /proc (more reliable)
-            logger.debug("Attempting to find pods via /proc...")
-            pod_cgroups = self._find_pod_cgroups_via_proc()
+            # 1. Lấy danh sách UID từ API (Nguồn chuẩn)
+            api_uids = set(self.metadata_cache.get_all_uids())
             
-            if pod_cgroups:
-                logger.info(f"Found {len(pod_cgroups)} pods via /proc")
-                
-                for pod_uid, cgroup_path in pod_cgroups.items():
-                    # Check if this pod is in our cache
+            # 2. Lấy danh sách UID từ Cgroup (Nguồn thực tế trên disk)
+            found_cgroups = self._find_pod_cgroups_via_proc()
+            cgroup_uids = set(found_cgroups.keys())
+
+            # --- DEBUG BLOCK: SO SÁNH 2 DANH SÁCH ---
+            logger.info("="*40)
+            logger.info(f"DEBUG COMPARE: API vs Cgroups")
+            logger.info(f"1. API Cache ({len(api_uids)} pods): {list(api_uids)[:3]} ...") # Chỉ in 3 cái đầu
+            logger.info(f"2. Cgroup Found ({len(cgroup_uids)} pods): {list(cgroup_uids)[:3]} ...") # Chỉ in 3 cái đầu
+            
+            # Tìm những thằng có trong Cgroup nhưng KHÔNG khớp với API
+            mismatch = cgroup_uids - api_uids
+            if mismatch:
+                logger.warning(f"MISMATCH DETECTED! Found {len(mismatch)} pods in cgroup not in API.")
+                logger.warning(f"Examples of mismatch UIDs: {list(mismatch)[:3]}")
+                logger.warning("Check if underscores (_) need to be hyphens (-) or vice versa.")
+            
+            # Tìm những thằng khớp nhau (Match)
+            matched = api_uids.intersection(cgroup_uids)
+            logger.info(f"MATCHED COUNT: {len(matched)} / {len(api_uids)}")
+            logger.info("="*40)
+            # ----------------------------------------
+
+            if found_cgroups:
+                for pod_uid, cgroup_path in found_cgroups.items():
                     if not self.metadata_cache.get(pod_uid):
                         continue
                         
-                    # Read metrics from cgroup path
                     cpu_seconds = self._read_cpu_stat(cgroup_path)
                     memory_bytes = self._read_memory_current(cgroup_path)
                     
                     if cpu_seconds is not None and memory_bytes is not None:
                         metrics[pod_uid] = (cpu_seconds, memory_bytes)
-                        logger.debug(f"Collected metrics for pod {pod_uid}")
-                
-                if metrics:
-                    return metrics
-                else:
-                    logger.warning(f"Found {len(pod_cgroups)} pod cgroups but none matched cache")
             
-            # Method 2: Fallback to filesystem walk
-            logger.debug("Falling back to filesystem walk...")
-            
-            # Try multiple possible cgroup locations
-            search_paths = [
-                os.path.join(self.CGROUP_ROOT, self.KUBEPODS_SLICE),
-                os.path.join(self.CGROUP_ROOT, "kubepods"),
-                self.CGROUP_ROOT  # Search from root for containerd
-            ]
-            
-            found_path = None
-            for path in search_paths:
-                if os.path.exists(path):
-                    # Check if there are any pod directories here
-                    if self._has_pod_dirs(path):
-                        found_path = path
-                        logger.info(f"Found pod cgroups in: {path}")
-                        break
-            
-            if not found_path:
-                logger.warning(f"No pod cgroups found in: {search_paths}")
-                return metrics
-                
-            # Walk through cgroup hierarchy
-            for root, dirs, files in os.walk(found_path):
-                # Look for pod directories (contain 'pod' in name)
-                if 'pod' not in root.lower():
-                    continue
-                    
-                if 'cpu.stat' in files and 'memory.current' in files:
-                    pod_uid = self._parse_pod_uid_from_path(root)
-                    
-                    if pod_uid and self.metadata_cache.get(pod_uid):
-                        cpu_seconds = self._read_cpu_stat(root)
-                        memory_bytes = self._read_memory_current(root)
-                        
-                        if cpu_seconds is not None and memory_bytes is not None:
-                            metrics[pod_uid] = (cpu_seconds, memory_bytes)
-                            logger.debug(f"Collected metrics for pod {pod_uid}")
-                            
         except Exception as e:
-            logger.error(f"Error collecting cgroup metrics: {e}", exc_info=True)
+            logger.error(f"Error collecting metrics: {e}", exc_info=True)
             
         return metrics
-    
-    def _has_pod_dirs(self, path: str) -> bool:
-        """Check if path contains pod directories"""
-        try:
-            count = 0
-            for root, dirs, files in os.walk(path):
-                for d in dirs:
-                    if 'pod' in d.lower():
-                        full_path = os.path.join(root, d)
-                        logger.debug(f"Found potential pod dir: {full_path}")
-                        count += 1
-                        if count >= 1:  # Found at least one
-                            return True
-                # Limit depth to avoid infinite recursion
-                depth = root.count(os.sep) - path.count(os.sep)
-                if depth > 5:
-                    break
-            
-            if count == 0:
-                logger.debug(f"No pod directories found in {path}")
-                # Log what we do see
-                try:
-                    contents = os.listdir(path)
-                    logger.debug(f"Contents of {path}: {contents[:10]}")
-                except:
-                    pass
-        except Exception as e:
-            logger.debug(f"Error checking {path}: {e}")
-        return False
-        
+
     def _read_cpu_stat(self, cgroup_path: str) -> Optional[float]:
-        """Read CPU usage from cpu.stat file"""
         try:
+            # Thêm debug path nếu không đọc được file
             cpu_stat_path = os.path.join(cgroup_path, 'cpu.stat')
             with open(cpu_stat_path, 'r') as f:
                 for line in f:
                     if line.startswith('usage_usec'):
                         usec = int(line.split()[1])
-                        return usec / 1_000_000  # Convert to seconds
-        except Exception as e:
-            logger.debug(f"Error reading cpu.stat: {e}")
+                        return usec / 1_000_000
+        except FileNotFoundError:
+            # logger.debug(f"File not found: {cpu_stat_path}") 
+            pass
+        except Exception:
+            pass
         return None
         
     def _read_memory_current(self, cgroup_path: str) -> Optional[int]:
-        """Read memory usage from memory.current file"""
         try:
             mem_path = os.path.join(cgroup_path, 'memory.current')
             with open(mem_path, 'r') as f:
                 return int(f.read().strip())
-        except Exception as e:
-            logger.debug(f"Error reading memory.current: {e}")
+        except Exception:
+            pass
         return None
 
 
