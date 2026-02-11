@@ -1,0 +1,237 @@
+---
+# MinIO for Mimir storage backend
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: minio
+  namespace: observability
+spec:
+  serviceName: minio
+  replicas: 1
+  selector:
+    matchLabels:
+      app: minio
+  template:
+    metadata:
+      labels:
+        app: minio
+    spec:
+      containers:
+      - name: minio
+        image: minio/minio:latest
+        args:
+        - server
+        - /data
+        - --console-address
+        - :9001
+        env:
+        - name: MINIO_ROOT_USER
+          value: "minio"
+        - name: MINIO_ROOT_PASSWORD
+          value: "minio123"
+        ports:
+        - containerPort: 9000
+          name: api
+        - containerPort: 9001
+          name: console
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        resources:
+          requests:
+            cpu: 200m
+            memory: 512Mi
+          limits:
+            cpu: 1000m
+            memory: 2Gi
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: local-path
+      resources:
+        requests:
+          storage: 10Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: observability
+spec:
+  selector:
+    app: minio
+  ports:
+  - name: api
+    port: 9000
+    targetPort: 9000
+  - name: console
+    port: 9001
+    targetPort: 9001
+  type: ClusterIP
+
+---
+# Mimir configuration
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mimir-config
+  namespace: observability
+data:
+  mimir.yaml: |
+    multitenancy_enabled: false
+    
+    blocks_storage:
+      backend: s3
+      s3:
+        endpoint: minio.observability.svc.cluster.local:9000
+        bucket_name: mimir-blocks
+        access_key_id: minio
+        secret_access_key: minio123
+        insecure: true
+      tsdb:
+        dir: /data/tsdb
+    
+    compactor:
+      data_dir: /data/compactor
+      sharding_ring:
+        kvstore:
+          store: memberlist
+    
+    distributor:
+      ring:
+        kvstore:
+          store: memberlist
+    
+    ingester:
+      ring:
+        kvstore:
+          store: memberlist
+        replication_factor: 1
+    
+    ruler_storage:
+      backend: s3
+      s3:
+        endpoint: minio.observability.svc.cluster.local:9000
+        bucket_name: mimir-ruler
+        access_key_id: minio
+        secret_access_key: minio123
+        insecure: true
+    
+    server:
+      http_listen_port: 8080
+      grpc_listen_port: 9095
+    
+    store_gateway:
+      sharding_ring:
+        replication_factor: 1
+        kvstore:
+          store: memberlist
+    
+    limits:
+      max_global_series_per_user: 0
+      max_global_series_per_metric: 0
+      ingestion_rate: 100000
+      ingestion_burst_size: 200000
+
+---
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mimir
+  namespace: observability
+spec:
+  serviceName: mimir
+  replicas: 1
+  selector:
+    matchLabels:
+      app: mimir
+  template:
+    metadata:
+      labels:
+        app: mimir
+    spec:
+      containers:
+      - name: mimir
+        image: grafana/mimir:latest
+        args:
+        - -config.file=/etc/mimir/mimir.yaml
+        - -target=all
+        ports:
+        - containerPort: 8080
+          name: http
+        - containerPort: 9095
+          name: grpc
+        volumeMounts:
+        - name: config
+          mountPath: /etc/mimir
+        - name: data
+          mountPath: /data
+        resources:
+          requests:
+            cpu: 500m
+            memory: 1Gi
+          limits:
+            cpu: 2000m
+            memory: 4Gi
+      volumes:
+      - name: config
+        configMap:
+          name: mimir-config
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: local-path
+      resources:
+        requests:
+          storage: 10Gi
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimir
+  namespace: observability
+spec:
+  selector:
+    app: mimir
+  ports:
+  - name: http
+    port: 8080
+    targetPort: 8080
+  - name: grpc
+    port: 9095
+    targetPort: 9095
+  - name: remote-write
+    port: 9009
+    targetPort: 8080
+  type: ClusterIP
+
+---
+# Job to create MinIO buckets
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-setup
+  namespace: observability
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: mc
+        image: minio/mc:latest
+        command:
+        - /bin/sh
+        - -c
+        - |
+          sleep 10
+          mc alias set myminio http://minio.observability.svc.cluster.local:9000 minio minio123
+          mc mb myminio/mimir-blocks --ignore-existing
+          mc mb myminio/mimir-ruler --ignore-existing
+          mc mb myminio/mimir-alertmanager --ignore-existing
+          echo "MinIO buckets created successfully"
