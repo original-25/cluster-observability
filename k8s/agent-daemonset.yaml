@@ -59,6 +59,7 @@ spec:
       hostPID: true
       hostNetwork: true
       dnsPolicy: ClusterFirstWithHostNet
+      runtimeClassName: nvidia
       containers:
       - name: agent
         image: gpu-agent:latest
@@ -72,6 +73,10 @@ spec:
           value: "alloy.observability.svc.cluster.local:4317"
         - name: PYTHONUNBUFFERED
           value: "1"
+        - name: NVIDIA_VISIBLE_DEVICES
+          value: "all"
+        - name: NVIDIA_DRIVER_CAPABILITIES
+          value: "utility,compute"
         securityContext:
           privileged: true  # Required for cgroup and GPU access
         resources:
@@ -88,9 +93,6 @@ spec:
         - name: proc
           mountPath: /proc
           readOnly: true
-        - name: nvidia
-          mountPath: /usr/local/nvidia
-          readOnly: true
       volumes:
       - name: cgroup
         hostPath:
@@ -100,10 +102,6 @@ spec:
         hostPath:
           path: /proc
           type: Directory
-      - name: nvidia
-        hostPath:
-          path: /usr/local/nvidia
-          type: DirectoryOrCreate
       tolerations:
       - effect: NoSchedule
         operator: Exists

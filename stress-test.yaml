@@ -1,0 +1,51 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: gpu-vram-holder-1
+  labels:
+    app: gpu-test
+spec:
+  restartPolicy: Never
+  containers:
+  - name: pytorch-vram-tester
+    # Sử dụng image PyTorch chính thức có sẵn CUDA
+    image: pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
+    command: ["python", "-c"]
+    args:
+    - |
+      import torch
+      import time
+      import sys
+
+      print("=== DUMMY GPU WORKLOAD STARTING ===")
+      if not torch.cuda.is_available():
+          print("Lỗi: Không tìm thấy GPU/CUDA!")
+          sys.exit(1)
+
+      device = torch.device("cuda")
+      print(f"Đã tìm thấy GPU: {torch.cuda.get_device_name(0)}")
+
+      # Khởi tạo ma trận 16000 x 16000 (kiểu float32)
+      # 16000 * 16000 * 4 bytes = 1,024,000,000 bytes ~= 1 GiB
+      matrix_size = 16000
+      print(f"Đang cấp phát tensor {matrix_size}x{matrix_size} lên VRAM...")
+      
+      try:
+          dummy_tensor = torch.randn(matrix_size, matrix_size, device=device)
+          allocated_mb = torch.cuda.memory_allocated() / (1024 * 1024)
+          print(f"Thành công! VRAM đang giữ: {allocated_mb:.2f} MB")
+      except Exception as e:
+          print(f"Lỗi cấp phát VRAM: {e}")
+          sys.exit(1)
+
+      print("Bắt đầu vòng lặp vô tận để giữ VRAM. Nhấn Ctrl+C để thoát.")
+      # Ngủ đông nhưng VRAM vẫn bị giữ
+      while True:
+          time.sleep(60)
+          
+    resources:
+      limits:
+        nvidia.com/gpu: 1  # Bắt buộc phải có để K8s cấp GPU cho Pod
+      requests:
+        cpu: "100m"
+        memory: "256Mi"
