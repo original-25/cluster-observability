@@ -109,7 +109,9 @@ data:
             "colorField": "VRAM",
             "groupByField": "node",
             "labelFields": [
-              "Value #VRAM"
+              "Value #VRAM",
+              "Value #CPU",
+              "Value #RAM"
             ],
             "sizeField": "Value #VRAM",
             "textField": "pod"
