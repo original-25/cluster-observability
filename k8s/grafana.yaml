@@ -1,4 +1,3 @@
----
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -14,6 +13,305 @@ data:
       url: http://mimir.observability.svc.cluster.local:8080/prometheus
       isDefault: true
       editable: true
+
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-gpu-treemap-dashboard
+  namespace: observability
+  labels:
+    grafana_dashboard: "1"
+data:
+  gpu-treemap-dashboard.json: |
+    {
+      "annotations": {
+        "list": []
+      },
+      "editable": true,
+      "fiscalYearStartMonth": 0,
+      "graphTooltip": 0,
+      "id": null,
+      "links": [],
+      "liveNow": false,
+      "panels": [
+        {
+          "datasource": {
+            "type": "prometheus",
+            "uid": "${datasource}"
+          },
+          "description": "GPU VRAM usage per Pod with Treemap visualization. Hierarchy: Cluster > Node > Pod. Size represents VRAM consumption. Hover to see CPU and RAM usage.",
+          "fieldConfig": {
+            "defaults": {
+              "color": {
+                "mode": "continuous-GrYlRd"
+              },
+              "custom": {
+                "hideFrom": {
+                  "legend": false,
+                  "tooltip": false,
+                  "viz": false
+                }
+              },
+              "mappings": [],
+              "thresholds": {
+                "mode": "absolute",
+                "steps": [
+                  {
+                    "color": "green",
+                    "value": null
+                  },
+                  {
+                    "color": "yellow",
+                    "value": 1073741824
+                  },
+                  {
+                    "color": "red",
+                    "value": 4294967296
+                  }
+                ]
+              },
+              "unit": "bytes"
+            },
+            "overrides": [
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "CPU"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "short"
+                  },
+                  {
+                    "id": "decimals",
+                    "value": 3
+                  }
+                ]
+              },
+              {
+                "matcher": {
+                  "id": "byName",
+                  "options": "RAM"
+                },
+                "properties": [
+                  {
+                    "id": "unit",
+                    "value": "bytes"
+                  }
+                ]
+              }
+            ]
+          },
+          "gridPos": {
+            "h": 24,
+            "w": 24,
+            "x": 0,
+            "y": 0
+          },
+          "id": 1,
+          "options": {
+            "textField": "Pod",
+            "sizeField": "VRAM",
+            "colorField": "VRAM",
+            "groupByField": "Node",
+            "labelFields": ["CPU", "RAM", "Namespace"],
+            "tiling": "treemapSquarify"
+          },
+          "pluginVersion": "2.0.1",
+          "targets": [
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (pod, node, namespace) (k8s_pod_gpu_memory_used_bytes{node=~\"$node\", namespace=~\"$namespace\"})",
+              "format": "table",
+              "instant": true,
+              "legendFormat": "__auto",
+              "range": false,
+              "refId": "VRAM"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (pod, node, namespace) (rate(k8s_pod_cpu_usage_seconds_total{node=~\"$node\", namespace=~\"$namespace\"}[1m]))",
+              "format": "table",
+              "instant": true,
+              "hide": false,
+              "legendFormat": "__auto",
+              "range": false,
+              "refId": "CPU"
+            },
+            {
+              "datasource": {
+                "type": "prometheus",
+                "uid": "${datasource}"
+              },
+              "editorMode": "code",
+              "expr": "sum by (pod, node, namespace) (k8s_pod_memory_usage_bytes{node=~\"$node\", namespace=~\"$namespace\"})",
+              "format": "table",
+              "instant": true,
+              "hide": false,
+              "legendFormat": "__auto",
+              "range": false,
+              "refId": "RAM"
+            }
+          ],
+          "title": "GPU Resource Usage Treemap (Cluster > Node > Pod)",
+          "transformations": [
+            {
+              "id": "merge",
+              "options": {}
+            },
+            {
+              "id": "organize",
+              "options": {
+                "excludeByName": {
+                  "Time": true,
+                  "__name__": true,
+                  "gpu_uuid": true,
+                  "job": true,
+                  "instance": true
+                },
+                "indexByName": {
+                  "pod": 0,
+                  "node": 1,
+                  "namespace": 2,
+                  "Value #VRAM": 3,
+                  "Value #CPU": 4,
+                  "Value #RAM": 5
+                },
+                "renameByName": {
+                  "Value #VRAM": "VRAM",
+                  "Value #CPU": "CPU",
+                  "Value #RAM": "RAM",
+                  "namespace": "Namespace",
+                  "node": "Node",
+                  "pod": "Pod"
+                }
+              }
+            },
+            {
+              "id": "filterByValue",
+              "options": {
+                "filters": [
+                  {
+                    "config": {
+                      "id": "greater",
+                      "options": {
+                        "value": 0
+                      }
+                    },
+                    "fieldName": "VRAM"
+                  }
+                ],
+                "match": "all",
+                "type": "include"
+              }
+            }
+          ],
+          "type": "marcusolsson-treemap-panel"
+        }
+      ],
+      "refresh": "10s",
+      "schemaVersion": 39,
+      "tags": ["gpu", "kubernetes", "treemap", "observability"],
+      "templating": {
+        "list": [
+          {
+            "current": {
+              "selected": false,
+              "text": "Mimir",
+              "value": "Mimir"
+            },
+            "hide": 0,
+            "includeAll": false,
+            "label": "Data Source",
+            "multi": false,
+            "name": "datasource",
+            "options": [],
+            "query": "prometheus",
+            "queryValue": "",
+            "refresh": 1,
+            "regex": "",
+            "skipUrlSync": false,
+            "type": "datasource"
+          },
+          {
+            "allValue": ".*",
+            "current": {
+              "selected": true,
+              "text": "All",
+              "value": "$__all"
+            },
+            "datasource": {
+              "type": "prometheus",
+              "uid": "${datasource}"
+            },
+            "definition": "label_values(k8s_pod_gpu_memory_used_bytes, node)",
+            "hide": 0,
+            "includeAll": true,
+            "label": "Node",
+            "multi": false,
+            "name": "node",
+            "options": [],
+            "query": {
+              "query": "label_values(k8s_pod_gpu_memory_used_bytes, node)",
+              "refId": "PrometheusVariableQueryEditor-VariableQuery"
+            },
+            "refresh": 2,
+            "regex": "",
+            "skipUrlSync": false,
+            "sort": 1,
+            "type": "query"
+          },
+          {
+            "allValue": ".*",
+            "current": {
+              "selected": true,
+              "text": "All",
+              "value": "$__all"
+            },
+            "datasource": {
+              "type": "prometheus",
+              "uid": "${datasource}"
+            },
+            "definition": "label_values(k8s_pod_gpu_memory_used_bytes{node=~\"$node\"}, namespace)",
+            "hide": 0,
+            "includeAll": true,
+            "label": "Namespace",
+            "multi": false,
+            "name": "namespace",
+            "options": [],
+            "query": {
+              "query": "label_values(k8s_pod_gpu_memory_used_bytes{node=~\"$node\"}, namespace)",
+              "refId": "PrometheusVariableQueryEditor-VariableQuery"
+            },
+            "refresh": 2,
+            "regex": "",
+            "skipUrlSync": false,
+            "sort": 1,
+            "type": "query"
+          }
+        ]
+      },
+      "time": {
+        "from": "now-5m",
+        "to": "now"
+      },
+      "timepicker": {},
+      "timezone": "",
+      "title": "GPU Cluster Resource Treemap",
+      "uid": "gpu-treemap-cluster",
+      "version": 1,
+      "weekStart": ""
+    }
 
 ---
 apiVersion: v1
@@ -36,164 +334,6 @@ data:
         path: /var/lib/grafana/dashboards
 
 ---
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: grafana-dashboard-gpu
-  namespace: observability
-data:
-  gpu-metrics.json: |
-    {
-      "dashboard": {
-        "title": "Kubernetes GPU Observability",
-        "tags": ["kubernetes", "gpu", "nvidia"],
-        "timezone": "browser",
-        "panels": [
-          {
-            "id": 1,
-            "title": "Pod Memory Usage",
-            "type": "timeseries",
-            "gridPos": {"h": 8, "w": 12, "x": 0, "y": 0},
-            "targets": [
-              {
-                "expr": "k8s_pod_memory_usage{namespace=\"$namespace\", pod=~\"$pod\"}",
-                "legendFormat": "{{pod}}"
-              }
-            ],
-            "fieldConfig": {
-              "defaults": {
-                "unit": "bytes"
-              }
-            }
-          },
-          {
-            "id": 2,
-            "title": "Pod CPU Usage",
-            "type": "timeseries",
-            "gridPos": {"h": 8, "w": 12, "x": 12, "y": 0},
-            "targets": [
-              {
-                "expr": "rate(k8s_pod_cpu_usage_seconds_total{namespace=\"$namespace\", pod=~\"$pod\"}[5m])",
-                "legendFormat": "{{pod}}"
-              }
-            ],
-            "fieldConfig": {
-              "defaults": {
-                "unit": "short"
-              }
-            }
-          },
-          {
-            "id": 3,
-            "title": "GPU VRAM Usage by Pod",
-            "type": "timeseries",
-            "gridPos": {"h": 8, "w": 12, "x": 0, "y": 8},
-            "targets": [
-              {
-                "expr": "k8s_pod_gpu_memory_used{namespace=\"$namespace\", pod=~\"$pod\"}",
-                "legendFormat": "{{pod}} - {{gpu_uuid}}"
-              }
-            ],
-            "fieldConfig": {
-              "defaults": {
-                "unit": "bytes"
-              }
-            }
-          },
-          {
-            "id": 4,
-            "title": "Node GPU Total Memory",
-            "type": "stat",
-            "gridPos": {"h": 4, "w": 12, "x": 12, "y": 8},
-            "targets": [
-              {
-                "expr": "k8s_node_gpu_total_memory{node=\"$node\"}",
-                "legendFormat": "{{gpu_uuid}}"
-              }
-            ],
-            "fieldConfig": {
-              "defaults": {
-                "unit": "bytes"
-              }
-            }
-          },
-          {
-            "id": 5,
-            "title": "GPU Memory Utilization %",
-            "type": "gauge",
-            "gridPos": {"h": 4, "w": 12, "x": 12, "y": 12},
-            "targets": [
-              {
-                "expr": "sum(k8s_pod_gpu_memory_used{node=\"$node\"}) by (gpu_uuid) / k8s_node_gpu_total_memory{node=\"$node\"} * 100",
-                "legendFormat": "{{gpu_uuid}}"
-              }
-            ],
-            "fieldConfig": {
-              "defaults": {
-                "unit": "percent",
-                "min": 0,
-                "max": 100
-              }
-            }
-          },
-          {
-            "id": 6,
-            "title": "Top 10 GPU Memory Consumers",
-            "type": "table",
-            "gridPos": {"h": 8, "w": 24, "x": 0, "y": 16},
-            "targets": [
-              {
-                "expr": "topk(10, sum(k8s_pod_gpu_memory_used) by (namespace, pod, gpu_uuid))",
-                "format": "table",
-                "instant": true
-              }
-            ],
-            "transformations": [
-              {
-                "id": "organize",
-                "options": {
-                  "excludeByName": {
-                    "Time": true
-                  }
-                }
-              }
-            ]
-          }
-        ],
-        "templating": {
-          "list": [
-            {
-              "name": "namespace",
-              "type": "query",
-              "query": "label_values(k8s_pod_memory_usage, namespace)",
-              "multi": false,
-              "includeAll": false
-            },
-            {
-              "name": "pod",
-              "type": "query",
-              "query": "label_values(k8s_pod_memory_usage{namespace=\"$namespace\"}, pod)",
-              "multi": true,
-              "includeAll": true
-            },
-            {
-              "name": "node",
-              "type": "query",
-              "query": "label_values(k8s_node_gpu_total_memory, node)",
-              "multi": false,
-              "includeAll": false
-            }
-          ]
-        },
-        "time": {
-          "from": "now-1h",
-          "to": "now"
-        },
-        "refresh": "10s"
-      }
-    }
-
----
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -211,7 +351,7 @@ spec:
     spec:
       containers:
       - name: grafana
-        image: grafana/grafana:latest
+        image: grafana/grafana:10.4.0 # Thay latest bằng version cụ thể
         ports:
         - containerPort: 3000
           name: http
@@ -219,16 +359,21 @@ spec:
         - name: GF_SECURITY_ADMIN_USER
           value: admin
         - name: GF_SECURITY_ADMIN_PASSWORD
-          value: admin
-        - name: GF_INSTALL_PLUGINS
-          value: ""
+          value: "admin" # Nên dùng Secret
+        - name: GF_PATHS_PLUGINS
+          value: "/var/lib/grafana/plugins"
         volumeMounts:
         - name: datasources
-          mountPath: /etc/grafana/provisioning/datasources
+          mountPath: /etc/grafana/provisioning/datasources/datasources.yaml
+          subPath: datasources.yaml
         - name: dashboards-config
-          mountPath: /etc/grafana/provisioning/dashboards
-        - name: dashboards
-          mountPath: /var/lib/grafana/dashboards
+          mountPath: /etc/grafana/provisioning/dashboards/dashboards.yaml
+          subPath: dashboards.yaml
+        - name: gpu-treemap-dashboard
+          mountPath: /var/lib/grafana/dashboards/gpu-treemap-dashboard.json
+          subPath: gpu-treemap-dashboard.json
+        - name: grafana-plugins
+          mountPath: /var/lib/grafana/plugins
         resources:
           requests:
             cpu: 100m
@@ -243,10 +388,13 @@ spec:
       - name: dashboards-config
         configMap:
           name: grafana-dashboards-config
-      - name: dashboards
+      - name: gpu-treemap-dashboard
         configMap:
-          name: grafana-dashboard-gpu
-
+          name: grafana-gpu-treemap-dashboard
+      - name: grafana-plugins
+        hostPath:
+          path: /var/lib/grafana-plugins
+          type: Directory
 ---
 apiVersion: v1
 kind: Service
