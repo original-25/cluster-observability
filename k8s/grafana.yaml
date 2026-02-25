@@ -43,16 +43,6 @@ data:
           "description": "GPU VRAM usage per Pod with Treemap visualization. Hierarchy: Cluster > Node > Pod. Size represents VRAM consumption. Hover to see CPU and RAM usage.",
           "fieldConfig": {
             "defaults": {
-              "color": {
-                "mode": "continuous-GrYlRd"
-              },
-              "custom": {
-                "hideFrom": {
-                  "legend": false,
-                  "tooltip": false,
-                  "viz": false
-                }
-              },
               "mappings": [],
               "thresholds": {
                 "mode": "absolute",
@@ -70,6 +60,9 @@ data:
                     "value": 4294967296
                   }
                 ]
+              },
+              "color": {
+                "mode": "continuous-GrYlRd"
               },
               "unit": "bytes"
             },
@@ -112,12 +105,14 @@ data:
           },
           "id": 1,
           "options": {
-            "textField": "Pod",
-            "sizeField": "VRAM",
+            "tiling": "treemapSquarify",
             "colorField": "VRAM",
-            "groupByField": "Node",
-            "labelFields": ["CPU", "RAM", "Namespace"],
-            "tiling": "treemapSquarify"
+            "groupByField": "node",
+            "labelFields": [
+              "Value #VRAM"
+            ],
+            "sizeField": "Value #VRAM",
+            "textField": "pod"
           },
           "pluginVersion": "2.0.1",
           "targets": [
@@ -142,8 +137,8 @@ data:
               "editorMode": "code",
               "expr": "sum by (pod, node, namespace) (rate(k8s_pod_cpu_usage_seconds_total{node=~\"$node\", namespace=~\"$namespace\"}[1m]))",
               "format": "table",
-              "instant": true,
               "hide": false,
+              "instant": true,
               "legendFormat": "__auto",
               "range": false,
               "refId": "CPU"
@@ -156,8 +151,8 @@ data:
               "editorMode": "code",
               "expr": "sum by (pod, node, namespace) (k8s_pod_memory_usage_bytes{node=~\"$node\", namespace=~\"$namespace\"})",
               "format": "table",
-              "instant": true,
               "hide": false,
+              "instant": true,
               "legendFormat": "__auto",
               "range": false,
               "refId": "RAM"
@@ -176,21 +171,21 @@ data:
                   "Time": true,
                   "__name__": true,
                   "gpu_uuid": true,
-                  "job": true,
-                  "instance": true
+                  "instance": true,
+                  "job": true
                 },
                 "indexByName": {
-                  "pod": 0,
-                  "node": 1,
-                  "namespace": 2,
-                  "Value #VRAM": 3,
                   "Value #CPU": 4,
-                  "Value #RAM": 5
+                  "Value #RAM": 5,
+                  "Value #VRAM": 3,
+                  "namespace": 2,
+                  "node": 1,
+                  "pod": 0
                 },
                 "renameByName": {
-                  "Value #VRAM": "VRAM",
                   "Value #CPU": "CPU",
                   "Value #RAM": "RAM",
+                  "Value #VRAM": "VRAM",
                   "namespace": "Namespace",
                   "node": "Node",
                   "pod": "Pod"
