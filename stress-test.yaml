@@ -1,20 +1,335 @@
 apiVersion: apps/v1
 kind: Deployment
 metadata:
-  name: gpu-vram-holder
+  name: gpu-vram-500mb
 spec:
   replicas: 2
   selector:
     matchLabels:
-      app: gpu-test
+      app: gpu-vram-500
   template:
     metadata:
       labels:
-        app: gpu-test
+        app: gpu-vram-500
     spec:
-      restartPolicy: Always
       containers:
-      - name: pytorch-vram-tester
+      - name: vram-500
+        image: pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
+        command: ["python", "-c"]
+        args:
+        - |
+          import torch, time, sys
+          if not torch.cuda.is_available():
+              sys.exit(1)
+          size = 11400  # ~500MB
+          t = torch.randn(size, size, device="cuda")
+          print(f"500MB pod VRAM: {torch.cuda.memory_allocated()/1024/1024:.2f} MB")
+          while True: time.sleep(60)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gpu-vram-200mb
+spec:
+  replicas: 3
+  selector:
+    matchLabels:
+      app: gpu-vram-200
+  template:
+    metadata:
+      labels:
+        app: gpu-vram-200
+    spec:
+      containers:
+      - name: vram-200
+        image: pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
+        command: ["python", "-c"]
+        args:
+        - |
+          import torch, time, sys
+          if not torch.cuda.is_available():
+              sys.exit(1)
+          size = 7200  # ~200MB
+          t = torch.randn(size, size, device="cuda")
+          print(f"200MB pod VRAM: {torch.cuda.memory_allocated()/1024/1024:.2f} MB")
+          while True: time.sleep(60)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gpu-vram-100mb
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gpu-vram-100
+  template:
+    metadata:
+      labels:
+        app: gpu-vram-100
+    spec:
+      containers:
+      - name: vram-100
+        image: pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
+        command: ["python", "-c"]
+        args:
+        - |
+          import torch, time, sys
+          if not torch.cuda.is_available():
+              sys.exit(1)
+          size = 5000  # ~100MB
+          t = torch.randn(size, size, device="cuda")
+          print(f"100MB pod VRAM: {torch.cuda.memory_allocated()/1024/1024:.2f} MB")
+          while True: time.sleep(60)
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gpu-vram-50mb
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: gpu-vram-50
+  template:
+    metadata:
+      labels:
+        app: gpu-vram-50
+    spec:
+      containers:
+      - name: vram-50
+        image: pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
+        command: ["python", "-c"]
+        args:
+        - |
+          import torch, time, sys
+          if not torch.cuda.is_available():
+              sys.exit(1)
+          size = 3500  # ~50MB
+          t = torch.randn(size, size, device="cuda")
+          print(f"50MB pod VRAM: {torch.cuda.memory_allocated()/1024/1024:.2f} MB")
+          while True: time.sleep(60)
+
+# Stress Test Workloads for K8s GPU Observability Agent
+# This manifest generates load to trigger various metrics:
+# - CPU Throttling, OOM events, Disk I/O, Network I/O, GPU metrics
+#
+# Apply:   kubectl apply -f stress-test-workloads.yaml
+# Delete:  kubectl delete -f stress-test-workloads.yaml
+# Or:      kubectl delete pods,deployments -l stress-test=true
+
+---
+# =============================================================================
+# 1. CPU Throttling Generator
+# Goal: Trigger k8s_pod_cpu_throttled_seconds_total metric
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cpu-throttle-generator
+  namespace: default
+  labels:
+    app: cpu-throttle-generator
+    stress-test: "true"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cpu-throttle-generator
+  template:
+    metadata:
+      labels:
+        app: cpu-throttle-generator
+        stress-test: "true"
+    spec:
+      containers:
+      - name: cpu-burner
+        image: busybox:1.36
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          echo "Starting CPU throttle generator..."
+          echo "CPU limit is very low, expect heavy throttling"
+          # Run infinite CPU-intensive loop
+          while true; do
+            # md5sum on /dev/urandom is CPU intensive
+            dd if=/dev/urandom bs=1024 count=1024 2>/dev/null | md5sum > /dev/null
+          done
+        resources:
+          requests:
+            cpu: "10m"
+            memory: "16Mi"
+          limits:
+            # Very strict CPU limit to guarantee throttling
+            cpu: "50m"
+            memory: "32Mi"
+
+---
+# =============================================================================
+# 2. OOM (Out of Memory) Generator
+# Goal: Trigger k8s_pod_memory_oom_total metric and high memory usage
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: oom-generator
+  namespace: default
+  labels:
+    app: oom-generator
+    stress-test: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: oom-generator
+  template:
+    metadata:
+      labels:
+        app: oom-generator
+        stress-test: "true"
+    spec:
+      containers:
+      - name: memory-eater
+        image: python:3.9-slim
+        command: ["python", "-c"]
+        args:
+        - |
+          import time
+          print("OOM Generator starting...")
+          print("Will allocate memory until OOMKilled")
+          a = []
+          chunk_size = 5 * 1024 * 1024  # 5MB chunks
+          allocated = 0
+          while True:
+              try:
+                  # Allocate 5MB at a time
+                  a.append(b' ' * chunk_size)
+                  allocated += chunk_size
+                  print(f"Allocated: {allocated / (1024*1024):.1f} MB")
+                  time.sleep(0.5)  # Slow down to see the ramp-up
+              except MemoryError:
+                  print("MemoryError - waiting to be killed...")
+                  time.sleep(10)
+        resources:
+          requests:
+            cpu: "10m"
+            memory: "32Mi"
+          limits:
+            # Strict memory limit - will trigger OOMKill
+            cpu: "100m"
+            memory: "64Mi"
+      restartPolicy: Always  # Pod will restart after OOMKill
+
+---
+# =============================================================================
+# 3. Disk I/O and Network Loader
+# Goal: Trigger node_disk_read/write_bytes_total and node_network_receive_bytes_total
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: disk-network-loader
+  namespace: default
+  labels:
+    app: disk-network-loader
+    stress-test: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: disk-network-loader
+  template:
+    metadata:
+      labels:
+        app: disk-network-loader
+        stress-test: "true"
+    spec:
+      containers:
+      - name: io-generator
+        image: alpine:3.19
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          echo "Installing wget..."
+          apk add --no-cache wget curl
+
+          echo "Starting Disk I/O and Network load generator..."
+          
+          DOWNLOAD_URL="http://speedtest.tele2.net/10MB.zip"
+          DOWNLOAD_FILE="/tmp/downloaded_file.zip"
+          WRITE_FILE="/tmp/write_test.bin"
+          
+          while true; do
+            echo "=== Cycle Start ==="
+            
+            # Network RX: Download file from internet
+            echo "[Network RX] Downloading from $DOWNLOAD_URL..."
+            wget -q -O "$DOWNLOAD_FILE" "$DOWNLOAD_URL" 2>/dev/null || \
+              curl -s -o "$DOWNLOAD_FILE" "$DOWNLOAD_URL" 2>/dev/null || \
+              echo "Download failed, using local generation"
+            
+            # If download failed, generate local data
+            if [ ! -f "$DOWNLOAD_FILE" ] || [ ! -s "$DOWNLOAD_FILE" ]; then
+              echo "[Fallback] Generating local data..."
+              dd if=/dev/urandom of="$DOWNLOAD_FILE" bs=1M count=10 2>/dev/null
+            fi
+            
+            # Disk Write: Write random data
+            echo "[Disk Write] Writing 50MB random data..."
+            dd if=/dev/urandom of="$WRITE_FILE" bs=1M count=50 conv=fsync 2>/dev/null
+            
+            # Disk Read: Read the files back
+            echo "[Disk Read] Reading files..."
+            dd if="$DOWNLOAD_FILE" of=/dev/null bs=1M 2>/dev/null
+            dd if="$WRITE_FILE" of=/dev/null bs=1M 2>/dev/null
+            
+            # Cleanup
+            rm -f "$DOWNLOAD_FILE" "$WRITE_FILE"
+            
+            echo "=== Cycle Complete, sleeping 10s ==="
+            sleep 10
+          done
+        resources:
+          requests:
+            cpu: "50m"
+            memory: "64Mi"
+          limits:
+            cpu: "200m"
+            memory: "128Mi"
+        volumeMounts:
+        - name: tmp-volume
+          mountPath: /tmp
+      volumes:
+      - name: tmp-volume
+        emptyDir:
+          sizeLimit: 200Mi
+
+---
+# =============================================================================
+# 4. GPU Burner (requires NVIDIA GPU on node)
+# Goal: Trigger GPU utilization, temperature, power, and VRAM metrics
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: gpu-burner
+  namespace: default
+  labels:
+    app: gpu-burner
+    stress-test: "true"
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: gpu-burner
+  template:
+    metadata:
+      labels:
+        app: gpu-burner
+        stress-test: "true"
+    spec:
+      containers:
+      - name: gpu-stress
         image: pytorch/pytorch:2.1.0-cuda11.8-cudnn8-runtime
         command: ["python", "-c"]
         args:
@@ -23,32 +338,173 @@ spec:
           import time
           import sys
 
-          print("=== DUMMY GPU WORKLOAD STARTING ===")
+          print("=" * 60)
+          print("GPU BURNER - Stress Test Workload")
+          print("=" * 60)
+
           if not torch.cuda.is_available():
-              print("Lỗi: Không tìm thấy GPU/CUDA!")
-              sys.exit(1)
+              print("ERROR: No GPU/CUDA available!")
+              print("This pod requires a GPU node. Sleeping...")
+              while True:
+                  time.sleep(3600)
 
           device = torch.device("cuda")
-          print(f"Đã tìm thấy GPU: {torch.cuda.get_device_name(0)}")
+          gpu_name = torch.cuda.get_device_name(0)
+          print(f"GPU Found: {gpu_name}")
 
-          matrix_size = 16000
-          print(f"Đang cấp phát tensor {matrix_size}x{matrix_size} lên VRAM...")
-
+          # Allocate large tensors to consume VRAM
+          print("\n[1/3] Allocating VRAM...")
+          matrix_size = 8192  # Large matrix for VRAM consumption
           try:
-              dummy_tensor = torch.randn(matrix_size, matrix_size, device=device)
-              allocated_mb = torch.cuda.memory_allocated() / (1024 * 1024)
-              print(f"Thành công! VRAM đang giữ: {allocated_mb:.2f} MB")
-          except Exception as e:
-              print(f"Lỗi cấp phát VRAM: {e}")
-              sys.exit(1)
+              # Allocate ~500MB of VRAM
+              tensor_a = torch.randn(matrix_size, matrix_size, device=device, dtype=torch.float32)
+              tensor_b = torch.randn(matrix_size, matrix_size, device=device, dtype=torch.float32)
+              vram_mb = torch.cuda.memory_allocated() / (1024 * 1024)
+              print(f"VRAM allocated: {vram_mb:.1f} MB")
+          except RuntimeError as e:
+              print(f"VRAM allocation failed: {e}")
+              # Try smaller matrices
+              matrix_size = 4096
+              tensor_a = torch.randn(matrix_size, matrix_size, device=device, dtype=torch.float32)
+              tensor_b = torch.randn(matrix_size, matrix_size, device=device, dtype=torch.float32)
+              vram_mb = torch.cuda.memory_allocated() / (1024 * 1024)
+              print(f"VRAM allocated (reduced): {vram_mb:.1f} MB")
 
-          print("Giữ VRAM vô hạn...")
+          print("\n[2/3] Starting GPU compute stress loop...")
+          print("This will spike GPU utilization, temperature, and power")
+          
+          iteration = 0
           while True:
-              time.sleep(60)
+              iteration += 1
+              
+              # Heavy matrix multiplication - spikes GPU utilization
+              for _ in range(100):
+                  result = torch.matmul(tensor_a, tensor_b)
+                  torch.cuda.synchronize()  # Ensure computation completes
+              
+              # Print stats every 10 iterations
+              if iteration % 10 == 0:
+                  vram_mb = torch.cuda.memory_allocated() / (1024 * 1024)
+                  print(f"[Iteration {iteration}] VRAM: {vram_mb:.1f} MB, Running matmul...")
+              
+              # Small sleep to prevent total lockup
+              time.sleep(0.1)
         resources:
           requests:
             cpu: "100m"
-            memory: "256Mi"
-          limits:
-            cpu: "500m"
             memory: "512Mi"
+          limits:
+            cpu: "1000m"
+            memory: "2Gi"
+            nvidia.com/gpu: 1  # Request 1 GPU
+
+---
+# =============================================================================
+# 5. High Memory Usage (No OOM) - For memory limit percentage visualization
+# Goal: Show high memory usage without crashing
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: memory-pressure
+  namespace: default
+  labels:
+    app: memory-pressure
+    stress-test: "true"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: memory-pressure
+  template:
+    metadata:
+      labels:
+        app: memory-pressure
+        stress-test: "true"
+    spec:
+      containers:
+      - name: memory-holder
+        image: python:3.9-slim
+        command: ["python", "-c"]
+        args:
+        - |
+          import time
+          print("Memory Pressure Generator starting...")
+          print("Will allocate ~80% of limit and hold")
+          
+          # Allocate ~200MB and hold (80% of 256MB limit)
+          target_mb = 200
+          chunk_mb = 10
+          data = []
+          
+          for i in range(target_mb // chunk_mb):
+              data.append(b'X' * (chunk_mb * 1024 * 1024))
+              print(f"Allocated: {(i+1) * chunk_mb} MB")
+              time.sleep(0.5)
+          
+          print(f"Target reached: {target_mb} MB allocated")
+          print("Holding memory indefinitely...")
+          
+          while True:
+              # Touch the memory occasionally to prevent it being swapped
+              for chunk in data:
+                  _ = chunk[0]
+              time.sleep(30)
+        resources:
+          requests:
+            cpu: "10m"
+            memory: "128Mi"
+          limits:
+            cpu: "100m"
+            memory: "256Mi"
+
+---
+# =============================================================================
+# 6. Steady CPU Consumer - For CPU usage baseline
+# Goal: Show moderate CPU usage for comparison
+# =============================================================================
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: cpu-consumer
+  namespace: default
+  labels:
+    app: cpu-consumer
+    stress-test: "true"
+spec:
+  replicas: 2
+  selector:
+    matchLabels:
+      app: cpu-consumer
+  template:
+    metadata:
+      labels:
+        app: cpu-consumer
+        stress-test: "true"
+    spec:
+      containers:
+      - name: cpu-worker
+        image: busybox:1.36
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          echo "Starting steady CPU consumer..."
+          # Alternating work and sleep for visible CPU usage pattern
+          while true; do
+            # Work for 2 seconds
+            END=$(($(date +%s) + 2))
+            while [ $(date +%s) -lt $END ]; do
+              echo "scale=1000; 4*a(1)" | bc -l > /dev/null 2>&1 || \
+                dd if=/dev/urandom bs=256 count=1 2>/dev/null | md5sum > /dev/null
+            done
+            # Sleep for 1 second
+            sleep 1
+          done
+        resources:
+          requests:
+            cpu: "100m"
+            memory: "16Mi"
+          limits:
+            # Higher limit = no throttling
+            cpu: "500m"
+            memory: "32Mi"

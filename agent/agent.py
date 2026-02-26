@@ -49,6 +49,8 @@ class GpuUtilization:
     util_percent: int        # compute utilization 0-100
     mem_used_bytes: int      # total VRAM used on this GPU
     mem_total_bytes: int     # total VRAM capacity
+    temperature_celsius: int # GPU temperature in Celsius
+    power_watts: float       # GPU power consumption in Watts
 
 
 # ─────────────────────────────────────────────
@@ -150,18 +152,31 @@ class PodMetadataCache:
 # Cgroup Collector (CPU + Memory)
 # ─────────────────────────────────────────────
 
+@dataclass
+class PodCgroupMetrics:
+    """Per-pod cgroup metrics snapshot"""
+    delta_cpu_seconds: float
+    memory_bytes: int
+    memory_limit_bytes: int      # 0 if unlimited
+    delta_throttled_seconds: float
+    delta_oom_kill: int
+
+
 class CgroupCollector:
     """
-    Collect CPU (usage_usec) and Memory (memory.current) from cgroup v2.
-    Returns delta CPU seconds between collections to avoid double-counting.
+    Collect CPU (usage_usec), Memory (memory.current), CPU throttling,
+    memory limits and OOM events from cgroup v2.
+    Returns delta values between collections to avoid double-counting.
     """
 
     CGROUP_ROOT = "/sys/fs/cgroup"
 
     def __init__(self, metadata_cache: PodMetadataCache):
         self.metadata_cache = metadata_cache
-        # {pod_uid: last_cpu_usec}  – used to compute deltas
+        # {pod_uid: last_value}  – used to compute deltas
         self._prev_cpu_usec: Dict[str, int] = {}
+        self._prev_throttled_usec: Dict[str, int] = {}
+        self._prev_oom_kill: Dict[str, int] = {}
 
     # ── internal helpers ──────────────────────
 
@@ -231,15 +246,20 @@ class CgroupCollector:
             path = os.path.dirname(path)
         return None
 
-    def _read_cpu_usec(self, cgroup_path: str) -> Optional[int]:
+    def _read_cpu_stat(self, cgroup_path: str) -> Tuple[Optional[int], Optional[int]]:
+        """Read usage_usec and throttled_usec from cpu.stat."""
+        usage_usec = None
+        throttled_usec = None
         try:
             with open(os.path.join(cgroup_path, 'cpu.stat'), 'r') as f:
                 for line in f:
                     if line.startswith('usage_usec'):
-                        return int(line.split()[1])
+                        usage_usec = int(line.split()[1])
+                    elif line.startswith('throttled_usec'):
+                        throttled_usec = int(line.split()[1])
         except Exception:
             pass
-        return None
+        return usage_usec, throttled_usec
 
     def _read_memory_bytes(self, cgroup_path: str) -> Optional[int]:
         try:
@@ -249,16 +269,38 @@ class CgroupCollector:
             pass
         return None
 
+    def _read_memory_limit(self, cgroup_path: str) -> int:
+        """Read memory.max, return 0 if unlimited ('max' literal)."""
+        try:
+            with open(os.path.join(cgroup_path, 'memory.max'), 'r') as f:
+                val = f.read().strip()
+                if val == 'max':
+                    return 0
+                return int(val)
+        except Exception:
+            return 0
+
+    def _read_oom_events(self, cgroup_path: str) -> int:
+        """Read oom_kill count from memory.events."""
+        try:
+            with open(os.path.join(cgroup_path, 'memory.events'), 'r') as f:
+                for line in f:
+                    if line.startswith('oom_kill'):
+                        return int(line.split()[1])
+        except Exception:
+            pass
+        return 0
+
     # ── public interface ──────────────────────
 
-    def collect(self) -> Dict[str, Tuple[float, int]]:
+    def collect(self) -> Dict[str, PodCgroupMetrics]:
         """
-        Returns {pod_uid: (delta_cpu_seconds, memory_bytes)}
+        Returns {pod_uid: PodCgroupMetrics}
 
-        delta_cpu_seconds: CPU seconds consumed since LAST collection interval
-                           (safe to add() into an OTEL Counter each cycle)
+        All delta values are computed since the LAST collection interval
+        (safe to add() into OTEL Counters each cycle)
         """
-        results: Dict[str, Tuple[float, int]] = {}
+        results: Dict[str, PodCgroupMetrics] = {}
 
         api_uids = set(self.metadata_cache.get_all_uids())
         pod_cgroups = self._find_pod_cgroups()
@@ -278,7 +320,7 @@ class CgroupCollector:
             if not self.metadata_cache.get(pod_uid):
                 continue
 
-            cpu_usec = self._read_cpu_usec(cgroup_path)
+            cpu_usec, throttled_usec = self._read_cpu_stat(cgroup_path)
             mem_bytes = self._read_memory_bytes(cgroup_path)
 
             if cpu_usec is None or mem_bytes is None:
@@ -286,19 +328,298 @@ class CgroupCollector:
                 continue
 
             # Compute delta CPU seconds
-            prev = self._prev_cpu_usec.get(pod_uid, cpu_usec)
-            delta_usec = max(0, cpu_usec - prev)       # guard against counter reset
-            delta_seconds = delta_usec / 1_000_000.0
+            prev_cpu = self._prev_cpu_usec.get(pod_uid, cpu_usec)
+            delta_cpu_usec = max(0, cpu_usec - prev_cpu)
+            delta_cpu_seconds = delta_cpu_usec / 1_000_000.0
             self._prev_cpu_usec[pod_uid] = cpu_usec
 
-            results[pod_uid] = (delta_seconds, mem_bytes)
+            # Compute delta throttled seconds
+            if throttled_usec is not None:
+                prev_throttled = self._prev_throttled_usec.get(pod_uid, throttled_usec)
+                delta_throttled_usec = max(0, throttled_usec - prev_throttled)
+                delta_throttled_seconds = delta_throttled_usec / 1_000_000.0
+                self._prev_throttled_usec[pod_uid] = throttled_usec
+            else:
+                delta_throttled_seconds = 0.0
 
-        # Cleanup stale entries from prev map
+            # Read memory limit
+            mem_limit = self._read_memory_limit(cgroup_path)
+
+            # Compute delta OOM kills
+            oom_kill = self._read_oom_events(cgroup_path)
+            prev_oom = self._prev_oom_kill.get(pod_uid, oom_kill)
+            delta_oom = max(0, oom_kill - prev_oom)
+            self._prev_oom_kill[pod_uid] = oom_kill
+
+            results[pod_uid] = PodCgroupMetrics(
+                delta_cpu_seconds=delta_cpu_seconds,
+                memory_bytes=mem_bytes,
+                memory_limit_bytes=mem_limit,
+                delta_throttled_seconds=delta_throttled_seconds,
+                delta_oom_kill=delta_oom,
+            )
+
+        # Cleanup stale entries from prev maps
         gone = set(self._prev_cpu_usec.keys()) - cgroup_uids
         for uid in gone:
             self._prev_cpu_usec.pop(uid, None)
+            self._prev_throttled_usec.pop(uid, None)
+            self._prev_oom_kill.pop(uid, None)
 
         return results
+
+
+# ─────────────────────────────────────────────
+# Node Collector (Disk & Network)
+# ─────────────────────────────────────────────
+
+@dataclass
+class NodeDiskMetrics:
+    """Node disk metrics snapshot"""
+    total_bytes: int
+    used_bytes: int
+    free_bytes: int
+    delta_read_bytes: float
+    delta_write_bytes: float
+
+
+@dataclass
+class NodeNetworkMetrics:
+    """Node network metrics snapshot"""
+    delta_rx_bytes: float
+    delta_tx_bytes: float
+
+
+class NodeCollector:
+    """
+    Collect node-level metrics:
+      - Disk capacity (os.statvfs)
+      - Disk I/O (/proc/diskstats)
+      - Network I/O (/proc/net/dev)
+    """
+
+    def __init__(self):
+        self._prev_disk_read_bytes: int = 0
+        self._prev_disk_write_bytes: int = 0
+        self._prev_net_rx_bytes: int = 0
+        self._prev_net_tx_bytes: int = 0
+        self._initialized = False
+        self._main_block_device: Optional[str] = None
+
+    def _get_disk_capacity(self) -> Tuple[int, int, int]:
+        """Return (total_bytes, used_bytes, free_bytes) for root filesystem."""
+        try:
+            stat = os.statvfs('/')
+            total = stat.f_blocks * stat.f_frsize
+            free = stat.f_bfree * stat.f_frsize
+            used = total - free
+            return total, used, free
+        except Exception as e:
+            logger.error(f"Failed to get disk capacity: {e}")
+            return 0, 0, 0
+
+    def _get_main_block_device(self) -> Optional[str]:
+        """
+        Determine the main block device by checking what '/' is mounted on.
+        Returns device name like 'nvme0n1' or 'sda'.
+        Tries multiple sources for container compatibility.
+        """
+        if self._main_block_device:
+            return self._main_block_device
+
+        # Try multiple mount info sources (for containers with hostPID)
+        mount_files = ['/proc/1/mounts', '/proc/mounts', '/proc/1/mountinfo']
+        
+        for mount_file in mount_files:
+            try:
+                with open(mount_file, 'r') as f:
+                    for line in f:
+                        parts = line.split()
+                        # For mounts format: device mountpoint fstype ...
+                        # For mountinfo format: different structure
+                        if len(parts) >= 2:
+                            # Check if this is / or /host (some setups mount host root at /host)
+                            mount_point = parts[1] if 'mountinfo' not in mount_file else (parts[4] if len(parts) > 4 else '')
+                            if mount_point in ['/', '/host', '/rootfs']:
+                                device = parts[0] if 'mountinfo' not in mount_file else (parts[3] if len(parts) > 3 else parts[0])
+                                if device.startswith('/dev/'):
+                                    dev_name = os.path.basename(device)
+                                    # Strip partition number
+                                    if 'nvme' in dev_name:
+                                        match = re.match(r'(nvme\d+n\d+)', dev_name)
+                                        if match:
+                                            self._main_block_device = match.group(1)
+                                            logger.info(f"Detected main block device: {self._main_block_device} from {mount_file}")
+                                            return self._main_block_device
+                                    else:
+                                        match = re.match(r'([a-z]+)', dev_name)
+                                        if match:
+                                            self._main_block_device = match.group(1)
+                                            logger.info(f"Detected main block device: {self._main_block_device} from {mount_file}")
+                                            return self._main_block_device
+            except (FileNotFoundError, PermissionError):
+                continue
+            except Exception as e:
+                logger.debug(f"Error reading {mount_file}: {e}")
+                continue
+
+        # Fallback: scan /proc/diskstats for common device patterns
+        try:
+            with open('/proc/diskstats', 'r') as f:
+                for line in f:
+                    parts = line.split()
+                    if len(parts) >= 3:
+                        dev_name = parts[2]
+                        # Look for main block devices (not partitions, not loop/ram)
+                        if re.match(r'^(sd[a-z]|nvme\d+n\d+|vd[a-z]|xvd[a-z])$', dev_name):
+                            self._main_block_device = dev_name
+                            logger.info(f"Fallback: detected block device {dev_name} from /proc/diskstats")
+                            return self._main_block_device
+        except Exception as e:
+            logger.error(f"Failed to scan /proc/diskstats: {e}")
+
+        logger.warning("Could not detect main block device, using fallback 'sda'")
+        return 'sda'
+
+    def _read_diskstats(self) -> Tuple[int, int]:
+        """
+        Parse /proc/diskstats for the main block device.
+        Returns (read_bytes, write_bytes).
+        """
+        main_dev = self._get_main_block_device()
+        
+        # Also try with partitions (e.g., sda1, nvme0n1p1) if main device not found
+        devices_to_try = [main_dev]
+        if main_dev:
+            if 'nvme' in main_dev:
+                devices_to_try.extend([f"{main_dev}p1", f"{main_dev}p2", f"{main_dev}p3"])
+            else:
+                devices_to_try.extend([f"{main_dev}1", f"{main_dev}2", f"{main_dev}3"])
+
+        try:
+            with open('/proc/diskstats', 'r') as f:
+                lines = f.readlines()
+                
+            for target_dev in devices_to_try:
+                for line in lines:
+                    parts = line.split()
+                    if len(parts) >= 14:
+                        dev_name = parts[2]
+                        if dev_name == target_dev:
+                            # Field 5 (index 5): sectors read
+                            # Field 9 (index 9): sectors written
+                            sectors_read = int(parts[5])
+                            sectors_written = int(parts[9])
+                            sector_size = 512
+                            read_bytes = sectors_read * sector_size
+                            write_bytes = sectors_written * sector_size
+                            if read_bytes > 0 or write_bytes > 0:
+                                logger.debug(f"Disk I/O from {dev_name}: read={read_bytes}, write={write_bytes}")
+                                return read_bytes, write_bytes
+            
+            # If specific device not found, sum all real block devices
+            total_read = 0
+            total_write = 0
+            for line in lines:
+                parts = line.split()
+                if len(parts) >= 14:
+                    dev_name = parts[2]
+                    # Include main block devices only (not partitions, loop, ram)
+                    if re.match(r'^(sd[a-z]|nvme\d+n\d+|vd[a-z]|xvd[a-z])$', dev_name):
+                        sectors_read = int(parts[5])
+                        sectors_written = int(parts[9])
+                        total_read += sectors_read * 512
+                        total_write += sectors_written * 512
+            
+            if total_read > 0 or total_write > 0:
+                logger.debug(f"Disk I/O (sum all devices): read={total_read}, write={total_write}")
+                return total_read, total_write
+                        
+        except Exception as e:
+            logger.error(f"Failed to read /proc/diskstats: {e}")
+        
+        return 0, 0
+
+    def _read_net_dev(self) -> Tuple[int, int]:
+        """
+        Parse /proc/net/dev and sum RX/TX bytes across active interfaces.
+        Ignores 'lo' (loopback).
+        Returns (total_rx_bytes, total_tx_bytes).
+        """
+        total_rx = 0
+        total_tx = 0
+        try:
+            with open('/proc/net/dev', 'r') as f:
+                for line in f:
+                    line = line.strip()
+                    if ':' not in line:
+                        continue
+                    iface, stats = line.split(':', 1)
+                    iface = iface.strip()
+                    if iface == 'lo':
+                        continue
+                    parts = stats.split()
+                    if len(parts) >= 9:
+                        rx_bytes = int(parts[0])
+                        tx_bytes = int(parts[8])
+                        total_rx += rx_bytes
+                        total_tx += tx_bytes
+        except Exception as e:
+            logger.error(f"Failed to read /proc/net/dev: {e}")
+        return total_rx, total_tx
+
+    def collect(self) -> Tuple[NodeDiskMetrics, NodeNetworkMetrics]:
+        """
+        Collect node-level disk and network metrics.
+        Returns (disk_metrics, network_metrics) with delta values.
+        """
+        # Disk capacity
+        total_bytes, used_bytes, free_bytes = self._get_disk_capacity()
+
+        # Disk I/O (compute deltas)
+        read_bytes, write_bytes = self._read_diskstats()
+        if not self._initialized:
+            delta_read = 0.0
+            delta_write = 0.0
+        else:
+            delta_read = float(max(0, read_bytes - self._prev_disk_read_bytes))
+            delta_write = float(max(0, write_bytes - self._prev_disk_write_bytes))
+        self._prev_disk_read_bytes = read_bytes
+        self._prev_disk_write_bytes = write_bytes
+
+        # Network I/O (compute deltas)
+        rx_bytes, tx_bytes = self._read_net_dev()
+        if not self._initialized:
+            delta_rx = 0.0
+            delta_tx = 0.0
+        else:
+            delta_rx = float(max(0, rx_bytes - self._prev_net_rx_bytes))
+            delta_tx = float(max(0, tx_bytes - self._prev_net_tx_bytes))
+        self._prev_net_rx_bytes = rx_bytes
+        self._prev_net_tx_bytes = tx_bytes
+
+        self._initialized = True
+
+        disk_metrics = NodeDiskMetrics(
+            total_bytes=total_bytes,
+            used_bytes=used_bytes,
+            free_bytes=free_bytes,
+            delta_read_bytes=delta_read,
+            delta_write_bytes=delta_write,
+        )
+
+        network_metrics = NodeNetworkMetrics(
+            delta_rx_bytes=delta_rx,
+            delta_tx_bytes=delta_tx,
+        )
+
+        logger.debug(
+            f"Node metrics: disk={used_bytes}/{total_bytes}, "
+            f"disk_io=+{delta_read:.0f}r/+{delta_write:.0f}w, "
+            f"net=+{delta_rx:.0f}rx/+{delta_tx:.0f}tx"
+        )
+
+        return disk_metrics, network_metrics
 
 
 # ─────────────────────────────────────────────
@@ -388,12 +709,31 @@ class GPUInspector:
                     logger.debug(f"Cannot read utilization for GPU {gpu_idx}: {e}")
                     util_percent = 0
 
+                # ── GPU Temperature ──────────────────────────────────────
+                try:
+                    temp_celsius = pynvml.nvmlDeviceGetTemperature(
+                        handle, pynvml.NVML_TEMPERATURE_GPU
+                    )
+                except Exception as e:
+                    logger.debug(f"Cannot read temperature for GPU {gpu_idx}: {e}")
+                    temp_celsius = 0
+
+                # ── GPU Power ────────────────────────────────────────────
+                try:
+                    power_mw = pynvml.nvmlDeviceGetPowerUsage(handle)
+                    power_watts = power_mw / 1000.0  # Convert milliwatts to watts
+                except Exception as e:
+                    logger.debug(f"Cannot read power for GPU {gpu_idx}: {e}")
+                    power_watts = 0.0
+
                 gpu_utils.append(GpuUtilization(
                     gpu_uuid=gpu_uuid,
                     gpu_index=gpu_idx,
                     util_percent=util_percent,
                     mem_used_bytes=mem_info.used,
                     mem_total_bytes=mem_info.total,
+                    temperature_celsius=temp_celsius,
+                    power_watts=power_watts,
                 ))
 
                 # ── Per-process VRAM ─────────────────────────────────────
@@ -452,13 +792,20 @@ class MetricsExporter:
 
         self.meter = metrics.get_meter("k8s.pod.metrics")
 
-        # ── Instruments ──────────────────────────────────────────────────
+        # ── Pod-level Instruments ────────────────────────────────────────
 
         # CPU: monotonic counter – add() delta each interval
         self.cpu_counter = self.meter.create_counter(
             name="k8s_pod_cpu_usage_seconds_total",
             unit="s",
             description="Total CPU time consumed by Pod (monotonic counter, report delta each interval)",
+        )
+
+        # CPU Throttling: monotonic counter – add() delta each interval
+        self.cpu_throttled_counter = self.meter.create_counter(
+            name="k8s_pod_cpu_throttled_seconds_total",
+            unit="s",
+            description="Total CPU time throttled for Pod (monotonic counter, report delta each interval)",
         )
 
         # Memory: observable gauge (point-in-time)
@@ -469,6 +816,21 @@ class MetricsExporter:
             callbacks=[self._cb_memory],
         )
 
+        # Memory Limit: observable gauge
+        self.memory_limit_gauge = self.meter.create_observable_gauge(
+            name="k8s_pod_memory_limit_bytes",
+            unit="By",
+            description="Memory limit for Pod (0 if unlimited)",
+            callbacks=[self._cb_memory_limit],
+        )
+
+        # OOM events: monotonic counter – add() delta each interval
+        self.oom_counter = self.meter.create_counter(
+            name="k8s_pod_memory_oom_total",
+            unit="1",
+            description="Total OOM kill events for Pod (monotonic counter, report delta each interval)",
+        )
+
         # Pod VRAM: observable gauge
         self.pod_vram_gauge = self.meter.create_observable_gauge(
             name="k8s_pod_gpu_memory_used_bytes",
@@ -476,6 +838,8 @@ class MetricsExporter:
             description="GPU VRAM used by Pod processes",
             callbacks=[self._cb_pod_vram],
         )
+
+        # ── GPU-level Instruments ────────────────────────────────────────
 
         # GPU utilization %: observable gauge
         self.gpu_util_gauge = self.meter.create_observable_gauge(
@@ -501,12 +865,84 @@ class MetricsExporter:
             callbacks=[self._cb_gpu_used],
         )
 
+        # GPU Temperature: observable gauge
+        self.gpu_temp_gauge = self.meter.create_observable_gauge(
+            name="k8s_node_gpu_temperature_celsius",
+            unit="Cel",
+            description="GPU temperature in Celsius",
+            callbacks=[self._cb_gpu_temp],
+        )
+
+        # GPU Power: observable gauge
+        self.gpu_power_gauge = self.meter.create_observable_gauge(
+            name="k8s_node_gpu_power_watts",
+            unit="W",
+            description="GPU power consumption in Watts",
+            callbacks=[self._cb_gpu_power],
+        )
+
+        # ── Node-level Instruments ───────────────────────────────────────
+
+        # Disk capacity gauges
+        self.disk_total_gauge = self.meter.create_observable_gauge(
+            name="node_disk_total_bytes",
+            unit="By",
+            description="Total disk capacity in bytes",
+            callbacks=[self._cb_disk_total],
+        )
+
+        self.disk_used_gauge = self.meter.create_observable_gauge(
+            name="node_disk_used_bytes",
+            unit="By",
+            description="Used disk space in bytes",
+            callbacks=[self._cb_disk_used],
+        )
+
+        self.disk_free_gauge = self.meter.create_observable_gauge(
+            name="node_disk_free_bytes",
+            unit="By",
+            description="Free disk space in bytes",
+            callbacks=[self._cb_disk_free],
+        )
+
+        # Disk I/O counters
+        self.disk_read_counter = self.meter.create_counter(
+            name="node_disk_read_bytes_total",
+            unit="By",
+            description="Total bytes read from disk (monotonic counter, report delta each interval)",
+        )
+
+        self.disk_write_counter = self.meter.create_counter(
+            name="node_disk_write_bytes_total",
+            unit="By",
+            description="Total bytes written to disk (monotonic counter, report delta each interval)",
+        )
+
+        # Network I/O counters
+        self.net_rx_counter = self.meter.create_counter(
+            name="node_network_receive_bytes_total",
+            unit="By",
+            description="Total bytes received over network (monotonic counter, report delta each interval)",
+        )
+
+        self.net_tx_counter = self.meter.create_counter(
+            name="node_network_transmit_bytes_total",
+            unit="By",
+            description="Total bytes transmitted over network (monotonic counter, report delta each interval)",
+        )
+
         # ── State for observable callbacks ───────────────────────────────
         self._mem_state: Dict[Tuple, int] = {}
+        self._mem_limit_state: Dict[Tuple, int] = {}
         self._pod_vram_state: Dict[Tuple, int] = {}
         self._gpu_util_state: Dict[Tuple, int] = {}
         self._gpu_total_state: Dict[Tuple, int] = {}
         self._gpu_used_state: Dict[Tuple, int] = {}
+        self._gpu_temp_state: Dict[Tuple, int] = {}
+        self._gpu_power_state: Dict[Tuple, float] = {}
+        self._disk_total_state: Dict[Tuple, int] = {}
+        self._disk_used_state: Dict[Tuple, int] = {}
+        self._disk_free_state: Dict[Tuple, int] = {}
 
         logger.info(f"MetricsExporter ready. OTLP → {otlp_endpoint}")
 
@@ -514,6 +950,12 @@ class MetricsExporter:
 
     def _cb_memory(self, options):
         for labels, value in self._mem_state.items():
+            yield metrics.Observation(value, dict(zip(
+                ['node', 'namespace', 'pod'], labels
+            )))
+
+    def _cb_memory_limit(self, options):
+        for labels, value in self._mem_limit_state.items():
             yield metrics.Observation(value, dict(zip(
                 ['node', 'namespace', 'pod'], labels
             )))
@@ -542,24 +984,56 @@ class MetricsExporter:
                 ['node', 'gpu_uuid', 'gpu_index'], labels
             )))
 
+    def _cb_gpu_temp(self, options):
+        for labels, value in self._gpu_temp_state.items():
+            yield metrics.Observation(value, dict(zip(
+                ['node', 'gpu_uuid', 'gpu_index'], labels
+            )))
+
+    def _cb_gpu_power(self, options):
+        for labels, value in self._gpu_power_state.items():
+            yield metrics.Observation(value, dict(zip(
+                ['node', 'gpu_uuid', 'gpu_index'], labels
+            )))
+
+    def _cb_disk_total(self, options):
+        for labels, value in self._disk_total_state.items():
+            yield metrics.Observation(value, dict(zip(['node'], labels)))
+
+    def _cb_disk_used(self, options):
+        for labels, value in self._disk_used_state.items():
+            yield metrics.Observation(value, dict(zip(['node'], labels)))
+
+    def _cb_disk_free(self, options):
+        for labels, value in self._disk_free_state.items():
+            yield metrics.Observation(value, dict(zip(['node'], labels)))
+
     # ── Main export ───────────────────────────────────────────────────
 
     def export(
         self,
         metadata_cache: PodMetadataCache,
-        cgroup_metrics: Dict[str, Tuple[float, int]],
+        cgroup_metrics: Dict[str, PodCgroupMetrics],
         pod_vram: Dict[str, Dict[str, int]],
         gpu_utils: List[GpuUtilization],
+        disk_metrics: Optional[NodeDiskMetrics] = None,
+        network_metrics: Optional[NodeNetworkMetrics] = None,
     ):
         # Clear gauge state (re-populated below)
         self._mem_state.clear()
+        self._mem_limit_state.clear()
         self._pod_vram_state.clear()
         self._gpu_util_state.clear()
         self._gpu_total_state.clear()
         self._gpu_used_state.clear()
+        self._gpu_temp_state.clear()
+        self._gpu_power_state.clear()
+        self._disk_total_state.clear()
+        self._disk_used_state.clear()
+        self._disk_free_state.clear()
 
-        # ── CPU & Memory per pod ─────────────────────────────────────────
-        for pod_uid, (delta_cpu_sec, mem_bytes) in cgroup_metrics.items():
+        # ── CPU, Memory, Throttling & OOM per pod ────────────────────────
+        for pod_uid, pm in cgroup_metrics.items():
             meta = metadata_cache.get(pod_uid)
             if not meta:
                 continue
@@ -571,11 +1045,20 @@ class MetricsExporter:
             }
 
             # CPU: add DELTA (not cumulative total) each interval
-            if delta_cpu_sec > 0:
-                self.cpu_counter.add(delta_cpu_sec, labels)
+            if pm.delta_cpu_seconds > 0:
+                self.cpu_counter.add(pm.delta_cpu_seconds, labels)
+
+            # CPU Throttling: add DELTA each interval
+            if pm.delta_throttled_seconds > 0:
+                self.cpu_throttled_counter.add(pm.delta_throttled_seconds, labels)
+
+            # OOM: add DELTA each interval
+            if pm.delta_oom_kill > 0:
+                self.oom_counter.add(pm.delta_oom_kill, labels)
 
             key = (self.node_name, meta.namespace, meta.pod_name)
-            self._mem_state[key] = mem_bytes
+            self._mem_state[key] = pm.memory_bytes
+            self._mem_limit_state[key] = pm.memory_limit_bytes
 
         # ── Pod VRAM ─────────────────────────────────────────────────────
         for pod_uid, gpu_data in pod_vram.items():
@@ -592,11 +1075,35 @@ class MetricsExporter:
             self._gpu_util_state[key] = gu.util_percent
             self._gpu_total_state[key] = gu.mem_total_bytes
             self._gpu_used_state[key] = gu.mem_used_bytes
+            self._gpu_temp_state[key] = gu.temperature_celsius
+            self._gpu_power_state[key] = gu.power_watts
+
+        # ── Node Disk metrics ────────────────────────────────────────────
+        node_labels = {'node': self.node_name}
+        node_key = (self.node_name,)
+
+        if disk_metrics:
+            self._disk_total_state[node_key] = disk_metrics.total_bytes
+            self._disk_used_state[node_key] = disk_metrics.used_bytes
+            self._disk_free_state[node_key] = disk_metrics.free_bytes
+
+            if disk_metrics.delta_read_bytes > 0:
+                self.disk_read_counter.add(disk_metrics.delta_read_bytes, node_labels)
+            if disk_metrics.delta_write_bytes > 0:
+                self.disk_write_counter.add(disk_metrics.delta_write_bytes, node_labels)
+
+        # ── Node Network metrics ─────────────────────────────────────────
+        if network_metrics:
+            if network_metrics.delta_rx_bytes > 0:
+                self.net_rx_counter.add(network_metrics.delta_rx_bytes, node_labels)
+            if network_metrics.delta_tx_bytes > 0:
+                self.net_tx_counter.add(network_metrics.delta_tx_bytes, node_labels)
 
         logger.info(
-            f"Exported: {len(cgroup_metrics)} pods (cpu/mem), "
+            f"Exported: {len(cgroup_metrics)} pods (cpu/mem/throttle/oom), "
             f"{len(pod_vram)} pods (vram), "
-            f"{len(gpu_utils)} GPUs (util)"
+            f"{len(gpu_utils)} GPUs (util/temp/power), "
+            f"node (disk/net)"
         )
 
 
@@ -613,6 +1120,7 @@ class ObservabilityAgent:
         self.metadata_cache = PodMetadataCache(self.node_name)
         self.cgroup_collector = CgroupCollector(self.metadata_cache)
         self.gpu_inspector = GPUInspector(self.metadata_cache)
+        self.node_collector = NodeCollector()
         self.exporter = MetricsExporter(
             self.node_name,
             otlp_endpoint=os.getenv('OTLP_ENDPOINT', 'localhost:4317'),
@@ -640,12 +1148,15 @@ class ObservabilityAgent:
 
                 cgroup_metrics = self.cgroup_collector.collect()
                 pod_vram, gpu_utils = self.gpu_inspector.collect()
+                disk_metrics, network_metrics = self.node_collector.collect()
 
                 self.exporter.export(
                     self.metadata_cache,
                     cgroup_metrics,
                     pod_vram,
                     gpu_utils,
+                    disk_metrics,
+                    network_metrics,
                 )
 
                 if cached_uids and not cgroup_metrics:
