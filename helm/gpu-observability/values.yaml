@@ -1,0 +1,154 @@
+# Default values for gpu-observability chart
+
+# Namespace configuration
+# Note: Set create=false when using `helm install --create-namespace`
+namespace:
+  name: observability
+  create: false  # Use --create-namespace flag instead
+
+# GPU Agent configuration
+agent:
+  enabled: true
+  image:
+    repository: gpu-agent
+    tag: latest
+    pullPolicy: Never  # Use local image
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  # NVIDIA runtime class
+  runtimeClassName: nvidia
+  # OTLP endpoint for metrics export
+  otlpEndpoint: "alloy.observability.svc.cluster.local:4317"
+  # Service account name
+  serviceAccount:
+    name: gpu-agent
+    create: true
+  # Tolerations for scheduling on all nodes
+  tolerations:
+    - effect: NoSchedule
+      operator: Exists
+    - effect: NoExecute
+      operator: Exists
+
+# Grafana Alloy configuration (OTLP collector)
+alloy:
+  enabled: true
+  image:
+    repository: grafana/alloy
+    tag: latest
+    pullPolicy: IfNotPresent
+  replicas: 1
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 1Gi
+  service:
+    type: ClusterIP
+    httpPort: 12345
+    otlpGrpcPort: 4317
+    otlpHttpPort: 4318
+  # Mimir endpoint for remote write
+  mimirEndpoint: "http://mimir.observability.svc.cluster.local:9009/api/v1/push"
+
+# Mimir configuration (metrics storage)
+mimir:
+  enabled: true
+  image:
+    repository: grafana/mimir
+    tag: latest
+    pullPolicy: IfNotPresent
+  replicas: 1
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      cpu: 2000m
+      memory: 4Gi
+  storage:
+    size: 10Gi
+    storageClassName: local-path
+  service:
+    type: ClusterIP
+    httpPort: 8080
+    grpcPort: 9095
+    remoteWritePort: 9009
+  # MinIO configuration for S3 backend
+  s3:
+    endpoint: "minio.observability.svc.cluster.local:9000"
+    accessKeyId: minio
+    secretAccessKey: minio123
+    insecure: true
+  limits:
+    maxGlobalSeriesPerUser: 0
+    maxGlobalSeriesPerMetric: 0
+    ingestionRate: 100000
+    ingestionBurstSize: 200000
+
+# MinIO configuration (S3-compatible storage for Mimir)
+minio:
+  enabled: true
+  image:
+    repository: minio/minio
+    tag: latest
+    pullPolicy: IfNotPresent
+  replicas: 1
+  resources:
+    requests:
+      cpu: 200m
+      memory: 512Mi
+    limits:
+      cpu: 1000m
+      memory: 2Gi
+  storage:
+    size: 10Gi
+    storageClassName: local-path
+  credentials:
+    rootUser: minio
+    rootPassword: minio123
+  service:
+    type: ClusterIP
+    apiPort: 9000
+    consolePort: 9001
+  # Bucket setup job
+  setupJob:
+    enabled: true
+    image:
+      repository: minio/mc
+      tag: latest
+
+# Grafana configuration
+grafana:
+  enabled: true
+  image:
+    repository: grafana/grafana
+    tag: 10.4.0
+    pullPolicy: IfNotPresent
+  replicas: 1
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      cpu: 500m
+      memory: 512Mi
+  service:
+    type: NodePort
+    port: 3000
+  # Admin credentials
+  adminUser: admin
+  adminPassword: admin
+  # Datasource configuration
+  datasource:
+    url: "http://mimir.observability.svc.cluster.local:8080/prometheus"
+  # Plugin storage (hostPath)
+  plugins:
+    hostPath: /var/lib/grafana-plugins

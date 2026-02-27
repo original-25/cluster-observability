@@ -1,0 +1,61 @@
+{{- if .Values.grafana.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: grafana
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.grafana.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.grafana.replicas }}
+  selector:
+    matchLabels:
+      {{- include "gpu-observability.grafana.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-observability.grafana.selectorLabels" . | nindent 8 }}
+    spec:
+      containers:
+      - name: grafana
+        image: "{{ .Values.grafana.image.repository }}:{{ .Values.grafana.image.tag }}"
+        imagePullPolicy: {{ .Values.grafana.image.pullPolicy }}
+        ports:
+        - containerPort: {{ .Values.grafana.service.port }}
+          name: http
+        env:
+        - name: GF_SECURITY_ADMIN_USER
+          value: {{ .Values.grafana.adminUser | quote }}
+        - name: GF_SECURITY_ADMIN_PASSWORD
+          value: {{ .Values.grafana.adminPassword | quote }}
+        - name: GF_PATHS_PLUGINS
+          value: "/var/lib/grafana/plugins"
+        volumeMounts:
+        - name: datasources
+          mountPath: /etc/grafana/provisioning/datasources/datasources.yaml
+          subPath: datasources.yaml
+        - name: dashboards-config
+          mountPath: /etc/grafana/provisioning/dashboards/dashboards.yaml
+          subPath: dashboards.yaml
+        - name: unified-dashboard
+          mountPath: /var/lib/grafana/dashboards/unified-cluster-dashboard.json
+          subPath: unified-cluster-dashboard.json
+        - name: grafana-plugins
+          mountPath: /var/lib/grafana/plugins
+        resources:
+          {{- toYaml .Values.grafana.resources | nindent 10 }}
+      volumes:
+      - name: datasources
+        configMap:
+          name: grafana-datasources
+      - name: dashboards-config
+        configMap:
+          name: grafana-dashboards-config
+      - name: unified-dashboard
+        configMap:
+          name: grafana-unified-dashboard
+      - name: grafana-plugins
+        hostPath:
+          path: {{ .Values.grafana.plugins.hostPath }}
+          type: DirectoryOrCreate
+{{- end }}

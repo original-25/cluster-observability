@@ -1,0 +1,188 @@
+{{- if .Values.grafana.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: grafana-unified-dashboard
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.grafana.labels" . | nindent 4 }}
+    grafana_dashboard: "1"
+data:
+  unified-cluster-dashboard.json: |
+        {
+          "annotations": { "list": [] },
+          "editable": true,
+          "fiscalYearStartMonth": 0,
+          "graphTooltip": 1,
+          "id": null,
+          "links": [],
+          "liveNow": false,
+          "panels": [
+            { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 0 }, "id": 200, "panels": [], "title": "GPU Overview", "type": "row" },
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "description": "GPU VRAM usage per Pod with Treemap visualization. Hierarchy: Cluster > Node > Pod. Size represents VRAM consumption.",
+              "fieldConfig": {
+                "defaults": {
+                  "mappings": [],
+                  "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 1073741824 }, { "color": "red", "value": 4294967296 }] },
+                  "color": { "mode": "continuous-GrYlRd" },
+                  "unit": "bytes"
+                },
+                "overrides": [
+                  { "matcher": { "id": "byName", "options": "CPU" }, "properties": [{ "id": "unit", "value": "short" }, { "id": "decimals", "value": 3 }] },
+                  { "matcher": { "id": "byName", "options": "RAM" }, "properties": [{ "id": "unit", "value": "bytes" }] }
+                ]
+              },
+              "gridPos": { "h": 16, "w": 24, "x": 0, "y": 1 },
+              "id": 1,
+              "options": { "tiling": "treemapSquarify", "colorField": "VRAM", "groupByField": "node", "labelFields": ["Value #VRAM", "Value #CPU", "Value #RAM"], "sizeField": "Value #VRAM", "textField": "pod" },
+              "pluginVersion": "2.0.1",
+              "targets": [
+                { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "editorMode": "code", "expr": "sum by (pod, node, namespace) (k8s_pod_gpu_memory_used_bytes{node=~\"$node\", namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "VRAM" },
+                { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "editorMode": "code", "expr": "sum by (pod, node, namespace) (rate(k8s_pod_cpu_usage_seconds_total{node=~\"$node\", namespace=~\"$namespace\"}[1m]))", "format": "table", "instant": true, "refId": "CPU" },
+                { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "editorMode": "code", "expr": "sum by (pod, node, namespace) (k8s_pod_memory_usage_bytes{node=~\"$node\", namespace=~\"$namespace\"})", "format": "table", "instant": true, "refId": "RAM" }
+              ],
+              "title": "GPU Resource Usage Treemap (Cluster > Node > Pod)",
+              "transformations": [
+                { "id": "merge", "options": {} },
+                { "id": "organize", "options": { "excludeByName": { "Time": true, "__name__": true, "gpu_uuid": true, "instance": true, "job": true }, "indexByName": { "Value #CPU": 4, "Value #RAM": 5, "Value #VRAM": 3, "namespace": 2, "node": 1, "pod": 0 }, "renameByName": { "Value #CPU": "CPU", "Value #RAM": "RAM", "Value #VRAM": "VRAM", "namespace": "Namespace", "node": "Node", "pod": "Pod" } } },
+                { "id": "filterByValue", "options": { "filters": [{ "config": { "id": "greater", "options": { "value": 0 } }, "fieldName": "VRAM" }], "match": "all", "type": "include" } }
+              ],
+              "type": "marcusolsson-treemap-panel"
+            },
+            { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 17 }, "id": 201, "panels": [], "title": "GPU Metrics", "type": "row" },
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "description": "GPU utilization percentage and temperature over time",
+              "fieldConfig": {
+                "defaults": { "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "showPoints": "never", "spanNulls": false, "fillOpacity": 10, "lineWidth": 2 }, "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 70 }, { "color": "red", "value": 90 }] } },
+                "overrides": [
+                  { "matcher": { "id": "byRegexp", "options": ".*Temp.*" }, "properties": [{ "id": "custom.axisPlacement", "value": "right" }, { "id": "unit", "value": "celsius" }, { "id": "color", "value": { "mode": "fixed", "fixedColor": "orange" } }] },
+                  { "matcher": { "id": "byRegexp", "options": ".*Util.*" }, "properties": [{ "id": "custom.axisPlacement", "value": "left" }, { "id": "unit", "value": "percent" }, { "id": "max", "value": 100 }] }
+                ]
+              },
+              "gridPos": { "h": 8, "w": 12, "x": 0, "y": 18 },
+              "id": 2,
+              "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+              "targets": [
+                { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "k8s_node_gpu_utilization_percent_ratio{node=~\"$node\"}", "legendFormat": "{{ "{{gpu_uuid}}" }} Util %", "refId": "A" },
+                { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "k8s_node_gpu_temperature_celsius{node=~\"$node\"}", "legendFormat": "{{ "{{gpu_uuid}}" }} Temp °C", "refId": "B" }
+              ],
+              "title": "GPU Util vs Temp",
+              "type": "timeseries"
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "description": "GPU power consumption in Watts",
+              "fieldConfig": {
+                "defaults": { "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "showPoints": "never", "fillOpacity": 20, "lineWidth": 2, "gradientMode": "scheme" }, "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 200 }, { "color": "red", "value": 300 }] }, "unit": "watt", "color": { "mode": "palette-classic" } },
+                "overrides": []
+              },
+              "gridPos": { "h": 8, "w": 12, "x": 12, "y": 18 },
+              "id": 3,
+              "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+              "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "k8s_node_gpu_power_watts{node=~\"$node\"}", "legendFormat": "{{ "{{gpu_uuid}}" }} Power", "refId": "A" }],
+              "title": "GPU Power (Watts)",
+              "type": "timeseries"
+            },
+            { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 26 }, "id": 202, "panels": [], "title": "Pod Resources", "type": "row" },
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "description": "Rate of CPU throttling per pod",
+              "fieldConfig": {
+                "defaults": { "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "showPoints": "never", "fillOpacity": 10, "lineWidth": 1 }, "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 0.1 }, { "color": "red", "value": 0.5 }] }, "unit": "s/s", "color": { "mode": "palette-classic" } },
+                "overrides": []
+              },
+              "gridPos": { "h": 8, "w": 8, "x": 0, "y": 27 },
+              "id": 4,
+              "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+              "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "rate(k8s_pod_cpu_throttled_seconds_total{node=~\"$node\", namespace=~\"$namespace\"}[5m])", "legendFormat": "{{ "{{pod}}" }}", "refId": "A" }],
+              "title": "Pod CPU Throttling Rate",
+              "type": "timeseries"
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "description": "Memory usage percentage and OOM kill events per pod",
+              "fieldConfig": {
+                "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 80 }, { "color": "red", "value": 90 }] }, "custom": { "align": "auto", "cellOptions": { "type": "auto" }, "inspect": false } },
+                "overrides": [
+                  { "matcher": { "id": "byName", "options": "Usage %" }, "properties": [{ "id": "unit", "value": "percent" }, { "id": "custom.cellOptions", "value": { "type": "color-background", "mode": "gradient" } }, { "id": "thresholds", "value": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 80 }, { "color": "red", "value": 90 }] } }] },
+                  { "matcher": { "id": "byName", "options": "OOMs" }, "properties": [{ "id": "unit", "value": "short" }, { "id": "custom.cellOptions", "value": { "type": "color-text" } }, { "id": "thresholds", "value": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }] }
+                ]
+              },
+              "gridPos": { "h": 8, "w": 8, "x": 8, "y": 27 },
+              "id": 5,
+              "options": { "showHeader": true, "cellHeight": "sm", "footer": { "show": false }, "sortBy": [{ "desc": true, "displayName": "Usage %" }] },
+              "targets": [
+                { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "k8s_pod_memory_usage_bytes{node=~\"$node\", namespace=~\"$namespace\"} / (k8s_pod_memory_limit_bytes{node=~\"$node\", namespace=~\"$namespace\"} > 0) * 100", "format": "table", "instant": true, "refId": "UsagePct" },
+                { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "increase(k8s_pod_memory_oom_total{node=~\"$node\", namespace=~\"$namespace\"}[1h])", "format": "table", "instant": true, "refId": "OOMs" }
+              ],
+              "title": "Memory Risk & OOM Events",
+              "transformations": [
+                { "id": "merge", "options": {} },
+                { "id": "organize", "options": { "excludeByName": { "Time": true, "__name__": true, "job": true, "instance": true, "gpu_uuid": true }, "renameByName": { "Value #UsagePct": "Usage %", "Value #OOMs": "OOMs", "pod": "Pod", "namespace": "Namespace", "node": "Node" } } },
+                { "id": "filterByValue", "options": { "filters": [{ "fieldName": "Usage %", "config": { "id": "greaterOrEqual", "options": { "value": 0 } } }], "match": "all", "type": "include" } }
+              ],
+              "type": "table"
+            },
+            {
+              "datasource": { "type": "prometheus", "uid": "${datasource}" },
+              "description": "Network receive and transmit throughput",
+              "fieldConfig": {
+                "defaults": { "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "showPoints": "never", "fillOpacity": 20, "lineWidth": 2, "gradientMode": "opacity" }, "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] }, "unit": "Bps", "color": { "mode": "palette-classic" } },
+                "overrides": [
+                  { "matcher": { "id": "byRegexp", "options": ".*RX.*" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "blue" } }] },
+                  { "matcher": { "id": "byRegexp", "options": ".*TX.*" }, "properties": [{ "id": "color", "value": { "mode": "fixed", "fixedColor": "purple" } }] }
+                ]
+              },
+              "gridPos": { "h": 8, "w": 8, "x": 16, "y": 27 },
+              "id": 6,
+              "options": { "legend": { "displayMode": "list", "placement": "bottom", "showLegend": true }, "tooltip": { "mode": "multi", "sort": "desc" } },
+              "targets": [
+                { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "rate(node_network_receive_bytes_total{node=~\"$node\"}[5m])", "legendFormat": "{{ "{{node}}" }} RX", "refId": "A" },
+                { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "-rate(node_network_transmit_bytes_total{node=~\"$node\"}[5m])", "legendFormat": "{{ "{{node}}" }} TX", "refId": "B" }
+              ],
+              "title": "Node Network RX / TX",
+              "type": "timeseries"
+            },
+            { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 35 }, "id": 203, "panels": [], "title": "Disk Overview", "type": "row" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Maximum disk usage percentage across cluster", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 75 }, { "color": "orange", "value": 85 }, { "color": "red", "value": 90 }] }, "unit": "percent", "min": 0, "max": 100 }, "overrides": [] }, "gridPos": { "h": 4, "w": 4, "x": 0, "y": 36 }, "id": 10, "options": { "colorMode": "value", "graphMode": "area", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "max(node_disk_used_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100)", "instant": true, "refId": "A" }], "title": "Cluster Max Disk", "type": "stat" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Filesystems with usage above 90%", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] }, "unit": "short" }, "overrides": [] }, "gridPos": { "h": 4, "w": 4, "x": 4, "y": 36 }, "id": 11, "options": { "colorMode": "value", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "count((node_disk_used_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100) > 90) or vector(0)", "instant": true, "refId": "A" }], "title": "Critical (>90%)", "type": "stat" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Filesystems with usage 75-90%", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 1 }] }, "unit": "short" }, "overrides": [] }, "gridPos": { "h": 4, "w": 4, "x": 8, "y": 36 }, "id": 12, "options": { "colorMode": "value", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "count(((node_disk_used_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100) > 75) and ((node_disk_used_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100) <= 90)) or vector(0)", "instant": true, "refId": "A" }], "title": "Warning (75-90%)", "type": "stat" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Nodes with filesystem above 75%", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 10 }, { "color": "orange", "value": 25 }, { "color": "red", "value": 50 }] }, "unit": "percent", "min": 0, "max": 100 }, "overrides": [] }, "gridPos": { "h": 4, "w": 4, "x": 12, "y": 36 }, "id": 13, "options": { "colorMode": "value", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "count(max by (node) ((node_disk_used_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100) > 75)) / count(count by (node) (node_disk_total_bytes)) * 100 or vector(0)", "instant": true, "refId": "A" }], "title": "Disk Pressure %", "type": "stat" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Total filesystems", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] }, "unit": "short" }, "overrides": [] }, "gridPos": { "h": 4, "w": 4, "x": 16, "y": 36 }, "id": 14, "options": { "colorMode": "value", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "count(node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"})", "instant": true, "refId": "A" }], "title": "Filesystems", "type": "stat" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Total nodes", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "blue", "value": null }] }, "unit": "short" }, "overrides": [] }, "gridPos": { "h": 4, "w": 4, "x": 20, "y": 36 }, "id": 15, "options": { "colorMode": "value", "graphMode": "none", "justifyMode": "auto", "orientation": "auto", "reduceOptions": { "calcs": ["lastNotNull"], "fields": "", "values": false }, "textMode": "auto" }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "count(count by (node) (node_disk_total_bytes))", "instant": true, "refId": "A" }], "title": "Nodes", "type": "stat" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Cluster max disk usage trend", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 75 }, { "color": "red", "value": 90 }] }, "unit": "percent", "min": 0, "max": 100, "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "showPoints": "never", "fillOpacity": 15, "lineWidth": 2, "gradientMode": "opacity" }, "color": { "mode": "thresholds" } }, "overrides": [] }, "gridPos": { "h": 4, "w": 24, "x": 0, "y": 40 }, "id": 16, "options": { "legend": { "displayMode": "list", "placement": "right", "showLegend": false }, "tooltip": { "mode": "single", "sort": "none" } }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "max(node_disk_used_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100)", "legendFormat": "Cluster Max", "refId": "A" }], "title": "Cluster Disk Usage Trend", "type": "timeseries" },
+            { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 44 }, "id": 204, "panels": [], "title": "Disk Node-Level", "type": "row" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Top nodes by worst filesystem", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 75 }, { "color": "orange", "value": 85 }, { "color": "red", "value": 90 }] }, "unit": "percent", "min": 0, "max": 100, "custom": { "axisBorderShow": false, "fillOpacity": 80, "gradientMode": "scheme", "lineWidth": 1 }, "color": { "mode": "thresholds" } }, "overrides": [] }, "gridPos": { "h": 8, "w": 12, "x": 0, "y": 45 }, "id": 20, "options": { "barRadius": 0.1, "barWidth": 0.7, "fullHighlight": false, "groupWidth": 0.7, "legend": { "displayMode": "list", "placement": "right", "showLegend": false }, "orientation": "horizontal", "showValue": "always", "stacking": "none", "tooltip": { "mode": "single", "sort": "none" } }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "topk($topN, max by (node) (node_disk_used_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100))", "format": "time_series", "instant": true, "legendFormat": "{{ "{{node}}" }}", "refId": "A" }], "title": "Top $topN Nodes by Worst Disk", "type": "barchart" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Node disk summary", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 75 }, { "color": "red", "value": 90 }] }, "custom": { "align": "auto", "cellOptions": { "type": "auto" }, "inspect": false } }, "overrides": [{ "matcher": { "id": "byName", "options": "Max Usage %" }, "properties": [{ "id": "unit", "value": "percent" }, { "id": "custom.cellOptions", "value": { "type": "gauge", "mode": "gradient" } }, { "id": "min", "value": 0 }, { "id": "max", "value": 100 }] }, { "matcher": { "id": "byName", "options": "Critical FS" }, "properties": [{ "id": "custom.cellOptions", "value": { "type": "color-text" } }, { "id": "thresholds", "value": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "red", "value": 1 }] } }] }, { "matcher": { "id": "byName", "options": "Warning FS" }, "properties": [{ "id": "custom.cellOptions", "value": { "type": "color-text" } }, { "id": "thresholds", "value": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 1 }] } }] }] }, "gridPos": { "h": 8, "w": 12, "x": 12, "y": 45 }, "id": 21, "options": { "showHeader": true, "cellHeight": "sm", "footer": { "show": false }, "sortBy": [{ "desc": true, "displayName": "Max Usage %" }] }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "topk($topN, max by (node) (node_disk_used_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100))", "format": "table", "instant": true, "refId": "MaxUsage" }, { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "count by (node) (node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"})", "format": "table", "instant": true, "refId": "FSCount" }, { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "count by (node) ((node_disk_used_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100) > 90) or (count by (node) (node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"}) * 0)", "format": "table", "instant": true, "refId": "CriticalCount" }, { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "count by (node) (((node_disk_used_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100) > 75) and ((node_disk_used_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100) <= 90)) or (count by (node) (node_disk_total_bytes{mount_point!~\"/boot.*|/snap.*|/run.*\"}) * 0)", "format": "table", "instant": true, "refId": "WarningCount" }], "title": "Node Disk Summary", "transformations": [{ "id": "merge", "options": {} }, { "id": "organize", "options": { "excludeByName": { "Time": true, "__name__": true, "job": true, "instance": true }, "renameByName": { "Value #MaxUsage": "Max Usage %", "Value #FSCount": "Filesystems", "Value #CriticalCount": "Critical FS", "Value #WarningCount": "Warning FS", "node": "Node" }, "indexByName": { "Node": 0, "Max Usage %": 1, "Critical FS": 2, "Warning FS": 3, "Filesystems": 4 } } }, { "id": "filterByValue", "options": { "filters": [{ "fieldName": "Max Usage %", "config": { "id": "greaterOrEqual", "options": { "value": 0 } } }], "match": "all", "type": "include" } }], "type": "table" },
+            { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 53 }, "id": 205, "panels": [], "title": "Partition Drill-Down", "type": "row" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "All filesystems for selected node(s)", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 75 }, { "color": "red", "value": 90 }] }, "custom": { "align": "auto", "cellOptions": { "type": "auto" }, "inspect": false } }, "overrides": [{ "matcher": { "id": "byName", "options": "Usage %" }, "properties": [{ "id": "unit", "value": "percent" }, { "id": "custom.cellOptions", "value": { "type": "gauge", "mode": "gradient" } }, { "id": "min", "value": 0 }, { "id": "max", "value": 100 }] }, { "matcher": { "id": "byName", "options": "Used" }, "properties": [{ "id": "unit", "value": "bytes" }] }, { "matcher": { "id": "byName", "options": "Total" }, "properties": [{ "id": "unit", "value": "bytes" }] }, { "matcher": { "id": "byName", "options": "Free" }, "properties": [{ "id": "unit", "value": "bytes" }, { "id": "custom.cellOptions", "value": { "type": "color-text" } }, { "id": "thresholds", "value": { "mode": "absolute", "steps": [{ "color": "red", "value": null }, { "color": "yellow", "value": 5368709120 }, { "color": "green", "value": 21474836480 }] } }] }] }, "gridPos": { "h": 8, "w": 24, "x": 0, "y": 54 }, "id": 30, "options": { "showHeader": true, "cellHeight": "sm", "footer": { "show": false }, "sortBy": [{ "desc": true, "displayName": "Usage %" }] }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "node_disk_used_bytes{node=~\"$node\", mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{node=~\"$node\", mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100", "format": "table", "instant": true, "refId": "UsagePct" }, { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "node_disk_used_bytes{node=~\"$node\", mount_point!~\"/boot.*|/snap.*|/run.*\"}", "format": "table", "instant": true, "refId": "Used" }, { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "node_disk_total_bytes{node=~\"$node\", mount_point!~\"/boot.*|/snap.*|/run.*\"}", "format": "table", "instant": true, "refId": "Total" }, { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "node_disk_free_bytes{node=~\"$node\", mount_point!~\"/boot.*|/snap.*|/run.*\"}", "format": "table", "instant": true, "refId": "Free" }], "title": "Partition Details ($node)", "transformations": [{ "id": "merge", "options": {} }, { "id": "organize", "options": { "excludeByName": { "Time": true, "__name__": true, "job": true, "instance": true }, "renameByName": { "Value #UsagePct": "Usage %", "Value #Used": "Used", "Value #Total": "Total", "Value #Free": "Free", "node": "Node", "device": "Device", "mount_point": "Mount Point" }, "indexByName": { "Node": 0, "Device": 1, "Mount Point": 2, "Usage %": 3, "Used": 4, "Total": 5, "Free": 6 } } }, { "id": "filterByValue", "options": { "filters": [{ "fieldName": "Usage %", "config": { "id": "greaterOrEqual", "options": { "value": 0 } } }], "match": "all", "type": "include" } }], "type": "table" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Disk usage over time for selected node(s)", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 75 }, { "color": "red", "value": 90 }] }, "unit": "percent", "min": 0, "max": 100, "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "showPoints": "never", "fillOpacity": 10, "lineWidth": 2 }, "color": { "mode": "palette-classic" } }, "overrides": [] }, "gridPos": { "h": 6, "w": 24, "x": 0, "y": 62 }, "id": 31, "options": { "legend": { "displayMode": "table", "placement": "right", "showLegend": true, "calcs": ["lastNotNull", "max"] }, "tooltip": { "mode": "multi", "sort": "desc" } }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "topk($topN, node_disk_used_bytes{node=~\"$node\", mount_point!~\"/boot.*|/snap.*|/run.*\"} / node_disk_total_bytes{node=~\"$node\", mount_point!~\"/boot.*|/snap.*|/run.*\"} * 100)", "legendFormat": "{{ "{{node}}" }} {{ "{{mount_point}}" }}", "refId": "A" }], "title": "Disk Usage Trend ($node)", "type": "timeseries" },
+            { "collapsed": false, "gridPos": { "h": 1, "w": 24, "x": 0, "y": 68 }, "id": 206, "panels": [], "title": "Disk I/O", "type": "row" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Top nodes by read throughput", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 104857600 }, { "color": "red", "value": 524288000 }] }, "unit": "Bps", "custom": { "axisBorderShow": false, "fillOpacity": 80, "gradientMode": "scheme", "lineWidth": 1 }, "color": { "mode": "thresholds" } }, "overrides": [] }, "gridPos": { "h": 7, "w": 6, "x": 0, "y": 69 }, "id": 40, "options": { "barRadius": 0.1, "barWidth": 0.7, "fullHighlight": false, "groupWidth": 0.7, "legend": { "displayMode": "list", "placement": "bottom", "showLegend": false }, "orientation": "horizontal", "showValue": "always", "stacking": "none", "tooltip": { "mode": "single", "sort": "none" } }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "topk($topN, sum by (node) (rate(node_disk_read_bytes_total[5m])))", "format": "time_series", "instant": true, "legendFormat": "{{ "{{node}}" }}", "refId": "A" }], "title": "Top Nodes: Read I/O", "type": "barchart" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Top nodes by write throughput", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }, { "color": "yellow", "value": 104857600 }, { "color": "red", "value": 524288000 }] }, "unit": "Bps", "custom": { "axisBorderShow": false, "fillOpacity": 80, "gradientMode": "scheme", "lineWidth": 1 }, "color": { "mode": "thresholds" } }, "overrides": [] }, "gridPos": { "h": 7, "w": 6, "x": 6, "y": 69 }, "id": 41, "options": { "barRadius": 0.1, "barWidth": 0.7, "fullHighlight": false, "groupWidth": 0.7, "legend": { "displayMode": "list", "placement": "bottom", "showLegend": false }, "orientation": "horizontal", "showValue": "always", "stacking": "none", "tooltip": { "mode": "single", "sort": "none" } }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "topk($topN, sum by (node) (rate(node_disk_write_bytes_total[5m])))", "format": "time_series", "instant": true, "legendFormat": "{{ "{{node}}" }}", "refId": "A" }], "title": "Top Nodes: Write I/O", "type": "barchart" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Disk I/O trend per node", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] }, "unit": "Bps", "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "showPoints": "never", "fillOpacity": 15, "lineWidth": 2, "gradientMode": "opacity" }, "color": { "mode": "palette-classic" } }, "overrides": [{ "matcher": { "id": "byRegexp", "options": ".*Read.*" }, "properties": [{ "id": "custom.lineStyle", "value": { "fill": "solid" } }] }, { "matcher": { "id": "byRegexp", "options": ".*Write.*" }, "properties": [{ "id": "custom.transform", "value": "negative-Y" }] }] }, "gridPos": { "h": 7, "w": 12, "x": 12, "y": 69 }, "id": 42, "options": { "legend": { "displayMode": "table", "placement": "right", "showLegend": true, "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi", "sort": "desc" } }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "topk($topN, sum by (node) (rate(node_disk_read_bytes_total{node=~\"$node\"}[5m])))", "legendFormat": "{{ "{{node}}" }} Read", "refId": "A" }, { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "topk($topN, sum by (node) (rate(node_disk_write_bytes_total{node=~\"$node\"}[5m])))", "legendFormat": "{{ "{{node}}" }} Write", "refId": "B" }], "title": "Node Disk I/O Trend", "type": "timeseries" },
+            { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "description": "Per-device disk I/O", "fieldConfig": { "defaults": { "mappings": [], "thresholds": { "mode": "absolute", "steps": [{ "color": "green", "value": null }] }, "unit": "Bps", "custom": { "drawStyle": "line", "lineInterpolation": "smooth", "showPoints": "never", "fillOpacity": 10, "lineWidth": 2 }, "color": { "mode": "palette-classic" } }, "overrides": [{ "matcher": { "id": "byRegexp", "options": ".*Read.*" }, "properties": [{ "id": "custom.lineStyle", "value": { "fill": "solid" } }] }, { "matcher": { "id": "byRegexp", "options": ".*Write.*" }, "properties": [{ "id": "custom.lineStyle", "value": { "dash": [10, 10], "fill": "dash" } }] }] }, "gridPos": { "h": 7, "w": 24, "x": 0, "y": 76 }, "id": 43, "options": { "legend": { "displayMode": "table", "placement": "right", "showLegend": true, "calcs": ["mean", "max"] }, "tooltip": { "mode": "multi", "sort": "desc" } }, "targets": [{ "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "rate(node_disk_read_bytes_total{node=~\"$node\"}[5m])", "legendFormat": "{{ "{{device}}" }} Read", "refId": "A" }, { "datasource": { "type": "prometheus", "uid": "${datasource}" }, "expr": "rate(node_disk_write_bytes_total{node=~\"$node\"}[5m])", "legendFormat": "{{ "{{device}}" }} Write", "refId": "B" }], "title": "Device I/O Detail ($node)", "type": "timeseries" }
+          ],
+          "refresh": "30s",
+          "schemaVersion": 39,
+          "tags": ["gpu", "disk", "kubernetes", "observability", "production", "unified"],
+          "templating": {
+            "list": [
+              { "current": { "selected": false, "text": "Mimir", "value": "Mimir" }, "hide": 0, "includeAll": false, "label": "Data Source", "multi": false, "name": "datasource", "options": [], "query": "prometheus", "queryValue": "", "refresh": 1, "regex": "", "skipUrlSync": false, "type": "datasource" },
+              { "allValue": ".*", "current": { "selected": true, "text": "All", "value": "$__all" }, "datasource": { "type": "prometheus", "uid": "${datasource}" }, "definition": "label_values(k8s_pod_cpu_usage_seconds_total, node)", "hide": 0, "includeAll": true, "label": "Node", "multi": false, "name": "node", "options": [], "query": { "query": "label_values(k8s_pod_cpu_usage_seconds_total, node)", "refId": "PrometheusVariableQueryEditor-VariableQuery" }, "refresh": 2, "regex": "", "skipUrlSync": false, "sort": 1, "type": "query" },
+              { "allValue": ".*", "current": { "selected": true, "text": "All", "value": "$__all" }, "datasource": { "type": "prometheus", "uid": "${datasource}" }, "definition": "label_values(k8s_pod_cpu_usage_seconds_total{node=~\"$node\"}, namespace)", "hide": 0, "includeAll": true, "label": "Namespace", "multi": false, "name": "namespace", "options": [], "query": { "query": "label_values(k8s_pod_cpu_usage_seconds_total{node=~\"$node\"}, namespace)", "refId": "PrometheusVariableQueryEditor-VariableQuery" }, "refresh": 2, "regex": "", "skipUrlSync": false, "sort": 1, "type": "query" },
+              { "current": { "selected": false, "text": "10", "value": "10" }, "hide": 0, "includeAll": false, "label": "Top N", "multi": false, "name": "topN", "options": [{ "selected": false, "text": "5", "value": "5" }, { "selected": true, "text": "10", "value": "10" }, { "selected": false, "text": "15", "value": "15" }, { "selected": false, "text": "20", "value": "20" }, { "selected": false, "text": "50", "value": "50" }], "query": "5,10,15,20,50", "queryValue": "", "skipUrlSync": false, "type": "custom" }
+            ]
+          },
+          "time": { "from": "now-1h", "to": "now" },
+          "timepicker": {},
+          "timezone": "",
+          "title": "Unified Cluster Dashboard",
+          "uid": "unified-cluster-dashboard",
+          "version": 1,
+          "weekStart": ""
+        }
+{{- end }}

@@ -1,0 +1,65 @@
+{{- if .Values.mimir.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: mimir-config
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.mimir.labels" . | nindent 4 }}
+data:
+  mimir.yaml: |
+    multitenancy_enabled: false
+    
+    blocks_storage:
+      backend: s3
+      s3:
+        endpoint: {{ .Values.mimir.s3.endpoint }}
+        bucket_name: mimir-blocks
+        access_key_id: {{ .Values.mimir.s3.accessKeyId }}
+        secret_access_key: {{ .Values.mimir.s3.secretAccessKey }}
+        insecure: {{ .Values.mimir.s3.insecure }}
+      tsdb:
+        dir: /data/tsdb
+    
+    compactor:
+      data_dir: /data/compactor
+      sharding_ring:
+        kvstore:
+          store: memberlist
+    
+    distributor:
+      ring:
+        kvstore:
+          store: memberlist
+    
+    ingester:
+      ring:
+        kvstore:
+          store: memberlist
+        replication_factor: 1
+    
+    ruler_storage:
+      backend: s3
+      s3:
+        endpoint: {{ .Values.mimir.s3.endpoint }}
+        bucket_name: mimir-ruler
+        access_key_id: {{ .Values.mimir.s3.accessKeyId }}
+        secret_access_key: {{ .Values.mimir.s3.secretAccessKey }}
+        insecure: {{ .Values.mimir.s3.insecure }}
+    
+    server:
+      http_listen_port: {{ .Values.mimir.service.httpPort }}
+      grpc_listen_port: {{ .Values.mimir.service.grpcPort }}
+    
+    store_gateway:
+      sharding_ring:
+        replication_factor: 1
+        kvstore:
+          store: memberlist
+    
+    limits:
+      max_global_series_per_user: {{ .Values.mimir.limits.maxGlobalSeriesPerUser }}
+      max_global_series_per_metric: {{ .Values.mimir.limits.maxGlobalSeriesPerMetric }}
+      ingestion_rate: {{ .Values.mimir.limits.ingestionRate }}
+      ingestion_burst_size: {{ .Values.mimir.limits.ingestionBurstSize }}
+{{- end }}

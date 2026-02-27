@@ -1,0 +1,82 @@
+Thank you for installing {{ .Chart.Name }}!
+
+Your GPU observability stack has been deployed to the '{{ include "gpu-observability.namespace" . }}' namespace.
+
+=== Components Deployed ===
+
+{{- if .Values.agent.enabled }}
+GPU Agent (DaemonSet):
+  - Collects GPU metrics from all nodes
+  - Exports metrics via OTLP to Alloy
+{{- end }}
+
+{{- if .Values.alloy.enabled }}
+Grafana Alloy:
+  - OTLP receiver on port {{ .Values.alloy.service.otlpGrpcPort }} (gRPC) and {{ .Values.alloy.service.otlpHttpPort }} (HTTP)
+  - Forwards metrics to Mimir
+{{- end }}
+
+{{- if .Values.mimir.enabled }}
+Grafana Mimir:
+  - Long-term metrics storage
+  - Query endpoint: http://mimir.{{ include "gpu-observability.namespace" . }}.svc.cluster.local:{{ .Values.mimir.service.httpPort }}/prometheus
+{{- end }}
+
+{{- if .Values.minio.enabled }}
+MinIO:
+  - S3-compatible storage backend for Mimir
+  - Console available at port {{ .Values.minio.service.consolePort }}
+{{- end }}
+
+{{- if .Values.grafana.enabled }}
+Grafana:
+  - Dashboard UI for visualizing GPU metrics
+  - Access Grafana:
+    {{- if eq .Values.grafana.service.type "NodePort" }}
+    kubectl get svc grafana -n {{ include "gpu-observability.namespace" . }} -o jsonpath='{.spec.ports[0].nodePort}'
+    {{- else }}
+    kubectl port-forward svc/grafana -n {{ include "gpu-observability.namespace" . }} 3000:{{ .Values.grafana.service.port }}
+    {{- end }}
+  - Default credentials: {{ .Values.grafana.adminUser }} / {{ .Values.grafana.adminPassword }}
+{{- end }}
+
+=== Quick Start ===
+
+1. Check deployment status:
+   kubectl get pods -n {{ include "gpu-observability.namespace" . }}
+
+2. Get Grafana URL:
+   {{- if eq .Values.grafana.service.type "NodePort" }}
+   NODE_IP=$(kubectl get nodes -o jsonpath='{.items[0].status.addresses[?(@.type=="InternalIP")].address}')
+   NODE_PORT=$(kubectl get svc grafana -n {{ include "gpu-observability.namespace" . }} -o jsonpath='{.spec.ports[0].nodePort}')
+   echo "Grafana URL: http://$NODE_IP:$NODE_PORT"
+   {{- else }}
+   kubectl port-forward svc/grafana -n {{ include "gpu-observability.namespace" . }} 3000:{{ .Values.grafana.service.port }} &
+   echo "Grafana URL: http://localhost:3000"
+   {{- end }}
+
+3. Login with: {{ .Values.grafana.adminUser }} / {{ .Values.grafana.adminPassword }}
+
+4. Navigate to "Unified Cluster Dashboard" to view GPU metrics
+
+=== Troubleshooting ===
+
+If metrics are not appearing:
+1. Check agent logs: kubectl logs -l app=gpu-agent -n {{ include "gpu-observability.namespace" . }}
+2. Check Alloy logs: kubectl logs -l app=alloy -n {{ include "gpu-observability.namespace" . }}
+3. Check Mimir logs: kubectl logs -l app=mimir -n {{ include "gpu-observability.namespace" . }}
+
+=== Uninstall ===
+
+To remove all resources created by this chart:
+   helm uninstall {{ .Release.Name }} -n {{ include "gpu-observability.namespace" . }}
+
+To also delete the namespace (WARNING: deletes all resources in namespace):
+   kubectl delete namespace {{ include "gpu-observability.namespace" . }}
+
+=== Upgrade ===
+
+To upgrade after making changes:
+   helm upgrade {{ .Release.Name }} <chart-path> -n {{ include "gpu-observability.namespace" . }}
+
+For more information, visit the project documentation.

@@ -1,0 +1,55 @@
+{{- if .Values.alloy.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: alloy-config
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.alloy.labels" . | nindent 4 }}
+data:
+  config.alloy: |
+    // OTLP receiver for metrics
+    otelcol.receiver.otlp "default" {
+      grpc {
+        endpoint = "0.0.0.0:{{ .Values.alloy.service.otlpGrpcPort }}"
+      }
+      
+      http {
+        endpoint = "0.0.0.0:{{ .Values.alloy.service.otlpHttpPort }}"
+      }
+      
+      output {
+        metrics = [otelcol.processor.batch.default.input]
+      }
+    }
+    
+    // Batch processor
+    otelcol.processor.batch "default" {
+      timeout = "10s"
+      send_batch_size = 1000
+      
+      output {
+        metrics = [otelcol.exporter.prometheus.default.input]
+      }
+    }
+    
+    // Export to Prometheus format
+    otelcol.exporter.prometheus "default" {
+      forward_to = [prometheus.remote_write.mimir.receiver]
+    }
+    
+    // Remote write to Mimir
+    prometheus.remote_write "mimir" {
+      endpoint {
+        url = {{ .Values.alloy.mimirEndpoint | quote }}
+        
+        queue_config {
+          capacity = 10000
+          max_shards = 10
+          min_shards = 1
+          max_samples_per_send = 5000
+          batch_send_deadline = "5s"
+        }
+      }
+    }
+{{- end }}

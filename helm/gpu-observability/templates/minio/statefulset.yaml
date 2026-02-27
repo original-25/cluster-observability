@@ -1,0 +1,53 @@
+{{- if .Values.minio.enabled }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: minio
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.minio.labels" . | nindent 4 }}
+spec:
+  serviceName: minio
+  replicas: {{ .Values.minio.replicas }}
+  selector:
+    matchLabels:
+      {{- include "gpu-observability.minio.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-observability.minio.selectorLabels" . | nindent 8 }}
+    spec:
+      containers:
+      - name: minio
+        image: "{{ .Values.minio.image.repository }}:{{ .Values.minio.image.tag }}"
+        imagePullPolicy: {{ .Values.minio.image.pullPolicy }}
+        args:
+        - server
+        - /data
+        - --console-address
+        - ":{{ .Values.minio.service.consolePort }}"
+        env:
+        - name: MINIO_ROOT_USER
+          value: {{ .Values.minio.credentials.rootUser | quote }}
+        - name: MINIO_ROOT_PASSWORD
+          value: {{ .Values.minio.credentials.rootPassword | quote }}
+        ports:
+        - containerPort: {{ .Values.minio.service.apiPort }}
+          name: api
+        - containerPort: {{ .Values.minio.service.consolePort }}
+          name: console
+        volumeMounts:
+        - name: data
+          mountPath: /data
+        resources:
+          {{- toYaml .Values.minio.resources | nindent 10 }}
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: {{ .Values.minio.storage.storageClassName }}
+      resources:
+        requests:
+          storage: {{ .Values.minio.storage.size }}
+{{- end }}

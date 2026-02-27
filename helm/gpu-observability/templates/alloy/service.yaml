@@ -1,0 +1,23 @@
+{{- if .Values.alloy.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: alloy
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.alloy.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "gpu-observability.alloy.selectorLabels" . | nindent 4 }}
+  ports:
+  - name: http
+    port: {{ .Values.alloy.service.httpPort }}
+    targetPort: {{ .Values.alloy.service.httpPort }}
+  - name: otlp-grpc
+    port: {{ .Values.alloy.service.otlpGrpcPort }}
+    targetPort: {{ .Values.alloy.service.otlpGrpcPort }}
+  - name: otlp-http
+    port: {{ .Values.alloy.service.otlpHttpPort }}
+    targetPort: {{ .Values.alloy.service.otlpHttpPort }}
+  type: {{ .Values.alloy.service.type }}
+{{- end }}

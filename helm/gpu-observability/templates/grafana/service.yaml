@@ -1,0 +1,17 @@
+{{- if .Values.grafana.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: grafana
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.grafana.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "gpu-observability.grafana.selectorLabels" . | nindent 4 }}
+  ports:
+  - name: http
+    port: {{ .Values.grafana.service.port }}
+    targetPort: {{ .Values.grafana.service.port }}
+  type: {{ .Values.grafana.service.type }}
+{{- end }}

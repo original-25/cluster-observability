@@ -1,0 +1,16 @@
+apiVersion: v2
+name: gpu-observability
+description: A Helm chart for GPU observability stack including agent, Grafana, Alloy, and Mimir
+type: application
+version: 0.1.0
+appVersion: "1.0.0"
+keywords:
+  - gpu
+  - observability
+  - monitoring
+  - nvidia
+  - kubernetes
+  - grafana
+  - mimir
+maintainers:
+  - name: GPU Observability Team

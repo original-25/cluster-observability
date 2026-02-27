@@ -1,0 +1,44 @@
+{{- if .Values.alloy.enabled }}
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: alloy
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.alloy.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.alloy.replicas }}
+  selector:
+    matchLabels:
+      {{- include "gpu-observability.alloy.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-observability.alloy.selectorLabels" . | nindent 8 }}
+    spec:
+      containers:
+      - name: alloy
+        image: "{{ .Values.alloy.image.repository }}:{{ .Values.alloy.image.tag }}"
+        imagePullPolicy: {{ .Values.alloy.image.pullPolicy }}
+        args:
+        - run
+        - /etc/alloy/config.alloy
+        - --server.http.listen-addr=0.0.0.0:{{ .Values.alloy.service.httpPort }}
+        - --storage.path=/var/lib/alloy/data
+        ports:
+        - containerPort: {{ .Values.alloy.service.httpPort }}
+          name: http
+        - containerPort: {{ .Values.alloy.service.otlpGrpcPort }}
+          name: otlp-grpc
+        - containerPort: {{ .Values.alloy.service.otlpHttpPort }}
+          name: otlp-http
+        volumeMounts:
+        - name: config
+          mountPath: /etc/alloy
+        resources:
+          {{- toYaml .Values.alloy.resources | nindent 10 }}
+      volumes:
+      - name: config
+        configMap:
+          name: alloy-config
+{{- end }}

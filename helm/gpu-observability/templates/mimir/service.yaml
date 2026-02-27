@@ -1,0 +1,23 @@
+{{- if .Values.mimir.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: mimir
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.mimir.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "gpu-observability.mimir.selectorLabels" . | nindent 4 }}
+  ports:
+  - name: http
+    port: {{ .Values.mimir.service.httpPort }}
+    targetPort: {{ .Values.mimir.service.httpPort }}
+  - name: grpc
+    port: {{ .Values.mimir.service.grpcPort }}
+    targetPort: {{ .Values.mimir.service.grpcPort }}
+  - name: remote-write
+    port: {{ .Values.mimir.service.remoteWritePort }}
+    targetPort: {{ .Values.mimir.service.httpPort }}
+  type: {{ .Values.mimir.service.type }}
+{{- end }}

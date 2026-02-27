@@ -1,0 +1,20 @@
+{{- if .Values.minio.enabled }}
+apiVersion: v1
+kind: Service
+metadata:
+  name: minio
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.minio.labels" . | nindent 4 }}
+spec:
+  selector:
+    {{- include "gpu-observability.minio.selectorLabels" . | nindent 4 }}
+  ports:
+  - name: api
+    port: {{ .Values.minio.service.apiPort }}
+    targetPort: {{ .Values.minio.service.apiPort }}
+  - name: console
+    port: {{ .Values.minio.service.consolePort }}
+    targetPort: {{ .Values.minio.service.consolePort }}
+  type: {{ .Values.minio.service.type }}
+{{- end }}

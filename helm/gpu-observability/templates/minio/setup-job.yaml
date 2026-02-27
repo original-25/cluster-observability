@@ -1,0 +1,30 @@
+{{- if and .Values.minio.enabled .Values.minio.setupJob.enabled }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: minio-setup
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.minio.labels" . | nindent 4 }}
+  annotations:
+    "helm.sh/hook": post-install,post-upgrade
+    "helm.sh/hook-weight": "5"
+    "helm.sh/hook-delete-policy": hook-succeeded
+spec:
+  template:
+    spec:
+      restartPolicy: OnFailure
+      containers:
+      - name: mc
+        image: "{{ .Values.minio.setupJob.image.repository }}:{{ .Values.minio.setupJob.image.tag }}"
+        command:
+        - /bin/sh
+        - -c
+        - |
+          sleep 10
+          mc alias set myminio http://minio.{{ include "gpu-observability.namespace" . }}.svc.cluster.local:{{ .Values.minio.service.apiPort }} {{ .Values.minio.credentials.rootUser }} {{ .Values.minio.credentials.rootPassword }}
+          mc mb myminio/mimir-blocks --ignore-existing
+          mc mb myminio/mimir-ruler --ignore-existing
+          mc mb myminio/mimir-alertmanager --ignore-existing
+          echo "MinIO buckets created successfully"
+{{- end }}

@@ -1,0 +1,52 @@
+{{- if .Values.mimir.enabled }}
+apiVersion: apps/v1
+kind: StatefulSet
+metadata:
+  name: mimir
+  namespace: {{ include "gpu-observability.namespace" . }}
+  labels:
+    {{- include "gpu-observability.mimir.labels" . | nindent 4 }}
+spec:
+  serviceName: mimir
+  replicas: {{ .Values.mimir.replicas }}
+  selector:
+    matchLabels:
+      {{- include "gpu-observability.mimir.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "gpu-observability.mimir.selectorLabels" . | nindent 8 }}
+    spec:
+      containers:
+      - name: mimir
+        image: "{{ .Values.mimir.image.repository }}:{{ .Values.mimir.image.tag }}"
+        imagePullPolicy: {{ .Values.mimir.image.pullPolicy }}
+        args:
+        - -config.file=/etc/mimir/mimir.yaml
+        - -target=all
+        ports:
+        - containerPort: {{ .Values.mimir.service.httpPort }}
+          name: http
+        - containerPort: {{ .Values.mimir.service.grpcPort }}
+          name: grpc
+        volumeMounts:
+        - name: config
+          mountPath: /etc/mimir
+        - name: data
+          mountPath: /data
+        resources:
+          {{- toYaml .Values.mimir.resources | nindent 10 }}
+      volumes:
+      - name: config
+        configMap:
+          name: mimir-config
+  volumeClaimTemplates:
+  - metadata:
+      name: data
+    spec:
+      accessModes: ["ReadWriteOnce"]
+      storageClassName: {{ .Values.mimir.storage.storageClassName }}
+      resources:
+        requests:
+          storage: {{ .Values.mimir.storage.size }}
+{{- end }}
