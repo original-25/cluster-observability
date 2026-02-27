@@ -77,6 +77,8 @@ spec:
           value: "all"
         - name: NVIDIA_DRIVER_CAPABILITIES
           value: "utility,compute"
+        - name: HOST_FS
+          value: "/hostfs"
         securityContext:
           privileged: true  # Required for cgroup and GPU access
         resources:
@@ -93,6 +95,10 @@ spec:
         - name: proc
           mountPath: /proc
           readOnly: true
+        - name: hostfs
+          mountPath: /hostfs
+          readOnly: true
+          mountPropagation: HostToContainer
       volumes:
       - name: cgroup
         hostPath:
@@ -101,6 +107,10 @@ spec:
       - name: proc
         hostPath:
           path: /proc
+          type: Directory
+      - name: hostfs
+        hostPath:
+          path: /
           type: Directory
       tolerations:
       - effect: NoSchedule

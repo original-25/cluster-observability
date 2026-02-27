@@ -373,14 +373,32 @@ class CgroupCollector:
 # Node Collector (Disk & Network)
 # ─────────────────────────────────────────────
 
+# Filesystem types to exclude (pseudo-filesystems, container layers, etc.)
+EXCLUDED_FS_TYPES = frozenset({
+    'tmpfs', 'devtmpfs', 'proc', 'sysfs', 'cgroup', 'cgroup2',
+    'nsfs', 'pstore', 'securityfs', 'debugfs', 'tracefs',
+    'overlay', 'squashfs', 'hugetlbfs', 'mqueue', 'configfs',
+    'fusectl', 'devpts', 'binfmt_misc', 'autofs', 'efivarfs',
+    'bpf', 'rpc_pipefs', 'nfsd', 'fuse.lxcfs',
+})
+
+
+@dataclass
+class DiskMetricsEntry:
+    """Per-disk/partition metrics snapshot"""
+    device_name: str           # e.g., 'sda1', 'nvme0n1p1', 'dm-0'
+    mount_point: str           # e.g., '/', '/data'
+    total_bytes: int           # from statvfs
+    used_bytes: int            # from statvfs
+    free_bytes: int            # from statvfs
+    delta_read_bytes: float    # I/O delta since last collection
+    delta_write_bytes: float   # I/O delta since last collection
+
+
 @dataclass
 class NodeDiskMetrics:
-    """Node disk metrics snapshot"""
-    total_bytes: int
-    used_bytes: int
-    free_bytes: int
-    delta_read_bytes: float
-    delta_write_bytes: float
+    """Node disk metrics snapshot for all disks"""
+    disks: List[DiskMetricsEntry] = field(default_factory=list)
 
 
 @dataclass
@@ -393,152 +411,239 @@ class NodeNetworkMetrics:
 class NodeCollector:
     """
     Collect node-level metrics:
-      - Disk capacity (os.statvfs)
-      - Disk I/O (/proc/diskstats)
+      - Disk capacity (os.statvfs) for all mounted filesystems
+      - Disk I/O (/proc/diskstats) per device
       - Network I/O (/proc/net/dev)
+    
+    Supports multi-disk environments with proper per-device tracking,
+    including LVM (dm-*) and software RAID (md*) devices.
+    
+    When running in a container, uses HOST_FS env var to translate
+    host paths to container-accessible paths.
     """
 
+    # Device pattern for real block devices (including LVM/RAID)
+    BLOCK_DEVICE_PATTERN = re.compile(
+        r'^(sd[a-z]+\d*|nvme\d+n\d+p?\d*|vd[a-z]+\d*|xvd[a-z]+\d*|dm-\d+|md\d+)$'
+    )
+
     def __init__(self):
-        self._prev_disk_read_bytes: int = 0
-        self._prev_disk_write_bytes: int = 0
+        # Per-device I/O tracking: {device_name: (read_bytes, write_bytes)}
+        self._prev_disk_io: Dict[str, Tuple[int, int]] = {}
         self._prev_net_rx_bytes: int = 0
         self._prev_net_tx_bytes: int = 0
         self._initialized = False
-        self._main_block_device: Optional[str] = None
+        # Cache device->mount_point mapping
+        self._device_to_mount: Dict[str, str] = {}
+        
+        # Host filesystem mount point inside container
+        # When running in a container with host root mounted at /hostfs,
+        # this allows translating host paths like /data -> /hostfs/data
+        self._host_fs_prefix = os.getenv('HOST_FS', '/hostfs').rstrip('/')
+        logger.info(f"Host filesystem prefix: {self._host_fs_prefix}")
 
-    def _get_disk_capacity(self) -> Tuple[int, int, int]:
-        """Return (total_bytes, used_bytes, free_bytes) for root filesystem."""
-        try:
-            stat = os.statvfs('/')
-            total = stat.f_blocks * stat.f_frsize
-            free = stat.f_bfree * stat.f_frsize
-            used = total - free
-            return total, used, free
-        except Exception as e:
-            logger.error(f"Failed to get disk capacity: {e}")
-            return 0, 0, 0
-
-    def _get_main_block_device(self) -> Optional[str]:
+    def _translate_to_container_path(self, host_mount_point: str) -> str:
         """
-        Determine the main block device by checking what '/' is mounted on.
-        Returns device name like 'nvme0n1' or 'sda'.
-        Tries multiple sources for container compatibility.
+        Translate a host mount point to the container-accessible path.
+        e.g., /data -> /hostfs/data (when HOST_FS=/hostfs)
+        
+        Special case: / -> /hostfs
         """
-        if self._main_block_device:
-            return self._main_block_device
+        if not self._host_fs_prefix:
+            return host_mount_point
+        
+        if host_mount_point == '/':
+            return self._host_fs_prefix
+        
+        # /data -> /hostfs/data
+        return self._host_fs_prefix + host_mount_point
 
-        # Try multiple mount info sources (for containers with hostPID)
-        mount_files = ['/proc/1/mounts', '/proc/mounts', '/proc/1/mountinfo']
+    def _parse_host_mounts(self) -> List[Tuple[str, str, str]]:
+        """
+        Parse /proc/1/mounts to get host mount namespace.
+        Returns list of (device, mount_point, fs_type) tuples.
+        
+        Filters out pseudo-filesystems using EXCLUDED_FS_TYPES.
+        Includes both block devices (/dev/*) and network/CSI mounts.
+        """
+        mounts = []
+        
+        # Try /proc/1/mounts first (host namespace with hostPID=true)
+        # Fall back to /proc/mounts if unavailable
+        mount_files = ['/proc/1/mounts', '/proc/mounts']
         
         for mount_file in mount_files:
             try:
                 with open(mount_file, 'r') as f:
                     for line in f:
-                        parts = line.split()
-                        # For mounts format: device mountpoint fstype ...
-                        # For mountinfo format: different structure
-                        if len(parts) >= 2:
-                            # Check if this is / or /host (some setups mount host root at /host)
-                            mount_point = parts[1] if 'mountinfo' not in mount_file else (parts[4] if len(parts) > 4 else '')
-                            if mount_point in ['/', '/host', '/rootfs']:
-                                device = parts[0] if 'mountinfo' not in mount_file else (parts[3] if len(parts) > 3 else parts[0])
-                                if device.startswith('/dev/'):
-                                    dev_name = os.path.basename(device)
-                                    # Strip partition number
-                                    if 'nvme' in dev_name:
-                                        match = re.match(r'(nvme\d+n\d+)', dev_name)
-                                        if match:
-                                            self._main_block_device = match.group(1)
-                                            logger.info(f"Detected main block device: {self._main_block_device} from {mount_file}")
-                                            return self._main_block_device
-                                    else:
-                                        match = re.match(r'([a-z]+)', dev_name)
-                                        if match:
-                                            self._main_block_device = match.group(1)
-                                            logger.info(f"Detected main block device: {self._main_block_device} from {mount_file}")
-                                            return self._main_block_device
-            except (FileNotFoundError, PermissionError):
+                        parts = line.strip().split()
+                        if len(parts) < 3:
+                            continue
+                        
+                        device = parts[0]
+                        mount_point = parts[1]
+                        fs_type = parts[2]
+                        
+                        # Skip pseudo-filesystems
+                        if fs_type in EXCLUDED_FS_TYPES:
+                            continue
+                        
+                        # Handle escaped characters in mount points (e.g., \040 for space)
+                        mount_point = mount_point.encode('utf-8').decode('unicode_escape')
+                        
+                        # Accept block devices (/dev/*)
+                        # Also accept network filesystems (nfs, cifs, glusterfs, ceph, etc.)
+                        # and CSI volumes (which may not start with /dev/)
+                        is_block_device = device.startswith('/dev/')
+                        is_network_fs = fs_type in {
+                            'nfs', 'nfs4', 'cifs', 'smb', 'smbfs',
+                            'glusterfs', 'ceph', 'fuse.ceph',
+                            'lustre', 'gpfs', 'pvfs2',
+                            'fuse.sshfs', 'fuse.s3fs', 'fuse.gcsfuse',
+                        }
+                        is_csi_volume = device.startswith('/var/lib/kubelet/') or '/csi/' in device
+                        
+                        if not (is_block_device or is_network_fs or is_csi_volume):
+                            continue
+                        
+                        mounts.append((device, mount_point, fs_type))
+                    
+                    if mounts:
+                        logger.debug(f"Parsed {len(mounts)} mounts from {mount_file}")
+                        return mounts
+                        
+            except (FileNotFoundError, PermissionError) as e:
+                logger.debug(f"Cannot read {mount_file}: {e}")
                 continue
             except Exception as e:
-                logger.debug(f"Error reading {mount_file}: {e}")
+                logger.warning(f"Error parsing {mount_file}: {e}")
                 continue
+        
+        return mounts
 
-        # Fallback: scan /proc/diskstats for common device patterns
+    def _get_disk_capacity(self, container_path: str) -> Tuple[int, int, int]:
+        """
+        Return (total_bytes, used_bytes, free_bytes) for a specific path.
+        Returns (0, 0, 0) if the path is not accessible.
+        
+        Note: Uses f_bavail (blocks available to unprivileged users) instead of
+        f_bfree for accurate free space that matches what 'df' reports.
+        This accounts for reserved blocks (typically 5% on ext4).
+        """
+        try:
+            stat = os.statvfs(container_path)
+            total = stat.f_blocks * stat.f_frsize
+            # f_bavail = blocks available to unprivileged users (what df shows)
+            # f_bfree = total free blocks (includes reserved blocks)
+            available = stat.f_bavail * stat.f_frsize
+            used = total - (stat.f_bfree * stat.f_frsize)
+            # Return available instead of free for user-visible free space
+            return total, used, available
+        except PermissionError:
+            logger.debug(f"Permission denied for statvfs on {container_path}")
+            return 0, 0, 0
+        except OSError as e:
+            logger.debug(f"OSError for statvfs on {container_path}: {e}")
+            return 0, 0, 0
+        except Exception as e:
+            logger.error(f"Failed to get disk capacity for {container_path}: {e}")
+            return 0, 0, 0
+
+    def _extract_device_name(self, device_path: str) -> str:
+        """Extract device name from full path (e.g., /dev/sda1 -> sda1)."""
+        return os.path.basename(device_path)
+
+    def _get_base_device(self, device_name: str) -> str:
+        """
+        Get the base block device from a partition name.
+        e.g., sda1 -> sda, nvme0n1p1 -> nvme0n1, dm-0 -> dm-0
+        """
+        # NVMe partitions: nvme0n1p1 -> nvme0n1
+        nvme_match = re.match(r'(nvme\d+n\d+)p?\d*$', device_name)
+        if nvme_match:
+            return nvme_match.group(1)
+        
+        # Standard partitions: sda1 -> sda, vda1 -> vda
+        std_match = re.match(r'([a-z]+)\d*$', device_name)
+        if std_match:
+            return std_match.group(1)
+        
+        # LVM/RAID devices: dm-0 stays dm-0, md0 stays md0
+        return device_name
+
+    def _read_diskstats_all(self) -> Dict[str, Tuple[int, int]]:
+        """
+        Parse /proc/diskstats for all relevant block devices.
+        Returns {device_name: (read_bytes, write_bytes)}.
+        """
+        disk_io: Dict[str, Tuple[int, int]] = {}
+        
         try:
             with open('/proc/diskstats', 'r') as f:
                 for line in f:
                     parts = line.split()
-                    if len(parts) >= 3:
-                        dev_name = parts[2]
-                        # Look for main block devices (not partitions, not loop/ram)
-                        if re.match(r'^(sd[a-z]|nvme\d+n\d+|vd[a-z]|xvd[a-z])$', dev_name):
-                            self._main_block_device = dev_name
-                            logger.info(f"Fallback: detected block device {dev_name} from /proc/diskstats")
-                            return self._main_block_device
-        except Exception as e:
-            logger.error(f"Failed to scan /proc/diskstats: {e}")
-
-        logger.warning("Could not detect main block device, using fallback 'sda'")
-        return 'sda'
-
-    def _read_diskstats(self) -> Tuple[int, int]:
-        """
-        Parse /proc/diskstats for the main block device.
-        Returns (read_bytes, write_bytes).
-        """
-        main_dev = self._get_main_block_device()
-        
-        # Also try with partitions (e.g., sda1, nvme0n1p1) if main device not found
-        devices_to_try = [main_dev]
-        if main_dev:
-            if 'nvme' in main_dev:
-                devices_to_try.extend([f"{main_dev}p1", f"{main_dev}p2", f"{main_dev}p3"])
-            else:
-                devices_to_try.extend([f"{main_dev}1", f"{main_dev}2", f"{main_dev}3"])
-
-        try:
-            with open('/proc/diskstats', 'r') as f:
-                lines = f.readlines()
-                
-            for target_dev in devices_to_try:
-                for line in lines:
-                    parts = line.split()
-                    if len(parts) >= 14:
-                        dev_name = parts[2]
-                        if dev_name == target_dev:
-                            # Field 5 (index 5): sectors read
-                            # Field 9 (index 9): sectors written
-                            sectors_read = int(parts[5])
-                            sectors_written = int(parts[9])
-                            sector_size = 512
-                            read_bytes = sectors_read * sector_size
-                            write_bytes = sectors_written * sector_size
-                            if read_bytes > 0 or write_bytes > 0:
-                                logger.debug(f"Disk I/O from {dev_name}: read={read_bytes}, write={write_bytes}")
-                                return read_bytes, write_bytes
-            
-            # If specific device not found, sum all real block devices
-            total_read = 0
-            total_write = 0
-            for line in lines:
-                parts = line.split()
-                if len(parts) >= 14:
+                    if len(parts) < 14:
+                        continue
+                    
                     dev_name = parts[2]
-                    # Include main block devices only (not partitions, loop, ram)
-                    if re.match(r'^(sd[a-z]|nvme\d+n\d+|vd[a-z]|xvd[a-z])$', dev_name):
+                    
+                    # Only include real block devices matching our pattern
+                    if not self.BLOCK_DEVICE_PATTERN.match(dev_name):
+                        continue
+                    
+                    # Field 5 (index 5): sectors read
+                    # Field 9 (index 9): sectors written
+                    try:
                         sectors_read = int(parts[5])
                         sectors_written = int(parts[9])
-                        total_read += sectors_read * 512
-                        total_write += sectors_written * 512
-            
-            if total_read > 0 or total_write > 0:
-                logger.debug(f"Disk I/O (sum all devices): read={total_read}, write={total_write}")
-                return total_read, total_write
-                        
+                    except (ValueError, IndexError):
+                        continue
+                    
+                    sector_size = 512
+                    read_bytes = sectors_read * sector_size
+                    write_bytes = sectors_written * sector_size
+                    
+                    disk_io[dev_name] = (read_bytes, write_bytes)
+                    
         except Exception as e:
             logger.error(f"Failed to read /proc/diskstats: {e}")
         
-        return 0, 0
+        return disk_io
+
+    def _calculate_io_delta(
+        self, 
+        device_name: str, 
+        current_read: int, 
+        current_write: int
+    ) -> Tuple[float, float]:
+        """
+        Calculate I/O delta for a device, handling counter resets.
+        Returns (delta_read_bytes, delta_write_bytes).
+        """
+        if not self._initialized:
+            return 0.0, 0.0
+        
+        prev = self._prev_disk_io.get(device_name)
+        if prev is None:
+            # New device, no previous state
+            return 0.0, 0.0
+        
+        prev_read, prev_write = prev
+        
+        # Handle counter reset (current < previous means counter wrapped or reset)
+        if current_read < prev_read:
+            delta_read = 0.0
+            logger.debug(f"Counter reset detected for {device_name} read: {prev_read} -> {current_read}")
+        else:
+            delta_read = float(current_read - prev_read)
+        
+        if current_write < prev_write:
+            delta_write = 0.0
+            logger.debug(f"Counter reset detected for {device_name} write: {prev_write} -> {current_write}")
+        else:
+            delta_write = float(current_write - prev_write)
+        
+        return delta_read, delta_write
 
     def _read_net_dev(self) -> Tuple[int, int]:
         """
@@ -571,22 +676,112 @@ class NodeCollector:
     def collect(self) -> Tuple[NodeDiskMetrics, NodeNetworkMetrics]:
         """
         Collect node-level disk and network metrics.
-        Returns (disk_metrics, network_metrics) with delta values.
+        Returns (disk_metrics, network_metrics) with per-device metrics.
         """
-        # Disk capacity
-        total_bytes, used_bytes, free_bytes = self._get_disk_capacity()
-
-        # Disk I/O (compute deltas)
-        read_bytes, write_bytes = self._read_diskstats()
-        if not self._initialized:
-            delta_read = 0.0
-            delta_write = 0.0
-        else:
-            delta_read = float(max(0, read_bytes - self._prev_disk_read_bytes))
-            delta_write = float(max(0, write_bytes - self._prev_disk_write_bytes))
-        self._prev_disk_read_bytes = read_bytes
-        self._prev_disk_write_bytes = write_bytes
-
+        disk_entries: List[DiskMetricsEntry] = []
+        
+        # Get all mounts from host namespace
+        mounts = self._parse_host_mounts()
+        
+        # Get all disk I/O stats
+        current_disk_io = self._read_diskstats_all()
+        current_device_names = set(current_disk_io.keys())
+        
+        # Build device -> mount_point mapping (prefer partition over base device)
+        # Track which mount points we've already seen to avoid duplicates
+        seen_mount_points: set = set()
+        # Track seen filesystem device IDs to deduplicate same underlying FS
+        seen_fs_devids: set = set()
+        mount_to_device: Dict[str, str] = {}
+        
+        for device_path, mount_point, fs_type in mounts:
+            if mount_point in seen_mount_points:
+                continue
+            
+            device_name = self._extract_device_name(device_path)
+            mount_to_device[mount_point] = device_name
+            seen_mount_points.add(mount_point)
+        
+        # Collect metrics for each unique mount point
+        for host_mount_point, device_name in mount_to_device.items():
+            # Translate host path to container-accessible path
+            container_path = self._translate_to_container_path(host_mount_point)
+            
+            # Check if mount point is accessible from within the container
+            if not os.path.exists(container_path):
+                logger.debug(
+                    f"Mount point {host_mount_point} not accessible in container "
+                    f"(tried {container_path})"
+                )
+                continue
+            
+            # Get the filesystem device ID to detect duplicates
+            try:
+                fs_devid = os.stat(container_path).st_dev
+            except (OSError, PermissionError) as e:
+                logger.debug(f"Cannot stat {container_path}: {e}")
+                continue
+            
+            # Skip if we've already seen this filesystem (same underlying device)
+            if fs_devid in seen_fs_devids:
+                logger.debug(
+                    f"Skipping {device_name}@{host_mount_point} - same filesystem "
+                    f"(devid={fs_devid}) already collected"
+                )
+                continue
+            seen_fs_devids.add(fs_devid)
+            
+            # Get capacity via statvfs (using container path)
+            total_bytes, used_bytes, free_bytes = self._get_disk_capacity(container_path)
+            
+            # Skip if we couldn't get capacity (permission denied, etc.)
+            if total_bytes == 0:
+                continue
+            
+            # Find I/O stats for this device
+            # Try exact device name first, then base device
+            io_device = device_name
+            if device_name not in current_disk_io:
+                base_device = self._get_base_device(device_name)
+                if base_device in current_disk_io:
+                    io_device = base_device
+                else:
+                    # No I/O stats available for this device
+                    io_device = None
+            
+            # Calculate I/O deltas
+            if io_device and io_device in current_disk_io:
+                current_read, current_write = current_disk_io[io_device]
+                delta_read, delta_write = self._calculate_io_delta(
+                    io_device, current_read, current_write
+                )
+            else:
+                delta_read, delta_write = 0.0, 0.0
+            
+            disk_entries.append(DiskMetricsEntry(
+                device_name=device_name,
+                mount_point=host_mount_point,  # Use original host path for labels
+                total_bytes=total_bytes,
+                used_bytes=used_bytes,
+                free_bytes=free_bytes,
+                delta_read_bytes=delta_read,
+                delta_write_bytes=delta_write,
+            ))
+            
+            # Log with usage percentage for verification
+            usage_pct = (used_bytes / total_bytes * 100) if total_bytes > 0 else 0
+            logger.debug(
+                f"Disk: {device_name}@{host_mount_point} (devid={fs_devid}) "
+                f"capacity={used_bytes}/{total_bytes} ({usage_pct:.1f}% used), "
+                f"io=+{delta_read:.0f}r/+{delta_write:.0f}w"
+            )
+        
+        # Update previous I/O state for all current devices
+        self._prev_disk_io = current_disk_io.copy()
+        
+        # Cleanup stale device entries (devices that disappeared)
+        # This is implicitly handled by replacing _prev_disk_io entirely
+        
         # Network I/O (compute deltas)
         rx_bytes, tx_bytes = self._read_net_dev()
         if not self._initialized:
@@ -600,13 +795,7 @@ class NodeCollector:
 
         self._initialized = True
 
-        disk_metrics = NodeDiskMetrics(
-            total_bytes=total_bytes,
-            used_bytes=used_bytes,
-            free_bytes=free_bytes,
-            delta_read_bytes=delta_read,
-            delta_write_bytes=delta_write,
-        )
+        disk_metrics = NodeDiskMetrics(disks=disk_entries)
 
         network_metrics = NodeNetworkMetrics(
             delta_rx_bytes=delta_rx,
@@ -614,8 +803,7 @@ class NodeCollector:
         )
 
         logger.debug(
-            f"Node metrics: disk={used_bytes}/{total_bytes}, "
-            f"disk_io=+{delta_read:.0f}r/+{delta_write:.0f}w, "
+            f"Node metrics: {len(disk_entries)} disks, "
             f"net=+{delta_rx:.0f}rx/+{delta_tx:.0f}tx"
         )
 
@@ -998,15 +1186,21 @@ class MetricsExporter:
 
     def _cb_disk_total(self, options):
         for labels, value in self._disk_total_state.items():
-            yield metrics.Observation(value, dict(zip(['node'], labels)))
+            yield metrics.Observation(value, dict(zip(
+                ['node', 'device', 'mount_point'], labels
+            )))
 
     def _cb_disk_used(self, options):
         for labels, value in self._disk_used_state.items():
-            yield metrics.Observation(value, dict(zip(['node'], labels)))
+            yield metrics.Observation(value, dict(zip(
+                ['node', 'device', 'mount_point'], labels
+            )))
 
     def _cb_disk_free(self, options):
         for labels, value in self._disk_free_state.items():
-            yield metrics.Observation(value, dict(zip(['node'], labels)))
+            yield metrics.Observation(value, dict(zip(
+                ['node', 'device', 'mount_point'], labels
+            )))
 
     # ── Main export ───────────────────────────────────────────────────
 
@@ -1079,31 +1273,39 @@ class MetricsExporter:
             self._gpu_power_state[key] = gu.power_watts
 
         # ── Node Disk metrics ────────────────────────────────────────────
-        node_labels = {'node': self.node_name}
-        node_key = (self.node_name,)
-
         if disk_metrics:
-            self._disk_total_state[node_key] = disk_metrics.total_bytes
-            self._disk_used_state[node_key] = disk_metrics.used_bytes
-            self._disk_free_state[node_key] = disk_metrics.free_bytes
+            for disk in disk_metrics.disks:
+                # Key includes device and mount_point for multi-disk support
+                disk_key = (self.node_name, disk.device_name, disk.mount_point)
+                disk_labels = {
+                    'node': self.node_name,
+                    'device': disk.device_name,
+                    'mount_point': disk.mount_point,
+                }
+                
+                self._disk_total_state[disk_key] = disk.total_bytes
+                self._disk_used_state[disk_key] = disk.used_bytes
+                self._disk_free_state[disk_key] = disk.free_bytes
 
-            if disk_metrics.delta_read_bytes > 0:
-                self.disk_read_counter.add(disk_metrics.delta_read_bytes, node_labels)
-            if disk_metrics.delta_write_bytes > 0:
-                self.disk_write_counter.add(disk_metrics.delta_write_bytes, node_labels)
+                if disk.delta_read_bytes > 0:
+                    self.disk_read_counter.add(disk.delta_read_bytes, disk_labels)
+                if disk.delta_write_bytes > 0:
+                    self.disk_write_counter.add(disk.delta_write_bytes, disk_labels)
 
         # ── Node Network metrics ─────────────────────────────────────────
+        node_labels = {'node': self.node_name}
         if network_metrics:
             if network_metrics.delta_rx_bytes > 0:
                 self.net_rx_counter.add(network_metrics.delta_rx_bytes, node_labels)
             if network_metrics.delta_tx_bytes > 0:
                 self.net_tx_counter.add(network_metrics.delta_tx_bytes, node_labels)
 
+        disk_count = len(disk_metrics.disks) if disk_metrics else 0
         logger.info(
             f"Exported: {len(cgroup_metrics)} pods (cpu/mem/throttle/oom), "
             f"{len(pod_vram)} pods (vram), "
             f"{len(gpu_utils)} GPUs (util/temp/power), "
-            f"node (disk/net)"
+            f"{disk_count} disks, net"
         )
 
 
