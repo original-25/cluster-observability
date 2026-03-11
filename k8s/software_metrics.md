@@ -112,11 +112,3 @@
 * **serving_creation_latency:** Thời gian từ lúc nhận lệnh deploy đến khi tạo ra InferenceService object.
 
 ---
-
-## 8. Benchmark vs Production Consistency
-* **benchmark_p95_latency:** Latency p95 đo được trong môi trường staging/test.
-* **production_p95_latency:** Latency p95 thực tế khi chạy thật.
-* **benchmark_throughput:** Thông lượng tối đa đo được khi benchmark.
-* **production_throughput:** Thông lượng thực tế đang phục vụ.
-* **latency_gap_ratio:** Tỷ lệ chênh lệch latency giữa môi trường test và thật (phát hiện môi trường không đồng nhất).
-* **throughput_gap_ratio:** Tỷ lệ chênh lệch thông lượng.
